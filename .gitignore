@@ -85,5 +85,4 @@ docs/_build/
 *.log
 .sessions/
 
-scripts/
 _test_data/
