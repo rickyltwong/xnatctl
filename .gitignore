@@ -87,3 +87,7 @@ docs/_build/
 .sessions/
 
 *.local.*
+
+# Git worktrees
+.worktrees/
+worktrees/
