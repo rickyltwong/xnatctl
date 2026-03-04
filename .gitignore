@@ -89,6 +89,7 @@ docs/plans/*.md
 
 *.local.*
 
+
 # Git worktrees
 .worktrees/
 worktrees/
