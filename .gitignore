@@ -81,14 +81,14 @@ Thumbs.db
 
 # Docs build
 docs/_build/
-docs/plans/*.md
+docs/plans/
+docs/features/
 
 # Project specific
 *.log
 .sessions/
 
 *.local.*
-
 
 # Git worktrees
 .worktrees/
