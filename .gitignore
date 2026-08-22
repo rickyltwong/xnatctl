@@ -93,3 +93,6 @@ docs/features/
 # Git worktrees
 .worktrees/
 worktrees/
+
+# Internal decision records (never re-add)
+docs/adr/
