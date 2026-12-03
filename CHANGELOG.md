@@ -10,6 +10,15 @@ All notable changes to this project will be documented in this file.
   (`ExamUploadResult.outcome`, returned by `ExamUploadService`) now gives its
   value, such as `complete`, instead of `ExamOutcome.COMPLETE`. Comparisons,
   `.value` and JSON output are unchanged.
+- A pip install now requires pydicom 3.0.1 or later. Under pydicom 3.0.0,
+  the first DICOM-reading command run from a fresh home directory
+  downloaded pydicom's example files from GitHub into `~/.pydicom`.
+- xnatctl no longer depends on python-dotenv, which it never used.
+- `-o`, `-q`, `-v`, `--no-color` and `--no-headers` given on `admin plugins`
+  or `session vars` now apply to the subcommand after them, as they already
+  did when given before the command group: `xnatctl admin plugins -o json
+  show ID` prints JSON. They were ignored before. `session vars set` writes
+  only status lines, to stderr, so `-o` does not change its output.
 
 ## 0.7.1 - 2026-11-26
 
