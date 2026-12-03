@@ -19,7 +19,11 @@ if TYPE_CHECKING:
 
 
 def get_profile(ctx: Context) -> Profile | None:
-    """Return the active profile, if configured and resolvable."""
+    """Return the active profile, or None if no config is loaded or it has no such profile.
+
+    Raises:
+        NoConfigurationError: If the loaded config has no profiles at all.
+    """
     if ctx.config is None:
         return None
 
