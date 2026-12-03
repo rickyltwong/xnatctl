@@ -5,7 +5,7 @@ import os
 import tempfile
 from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -273,6 +273,38 @@ class _NullHighlighter:
         from rich.text import Text
 
         return Text(text) if isinstance(text, str) else text
+
+
+@dataclass
+class HistoryClock:
+    """Fake time for the experiment-history poller."""
+
+    now: float = 0.0
+    sleeps: list[float] = field(default_factory=list)
+
+
+@pytest.fixture(autouse=True)
+def history_clock(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> HistoryClock:
+    """Run the experiment-history poller on fake time: ``sleep`` advances ``monotonic``.
+
+    No test waits in real time for a rename or merge to be confirmed, and a
+    test can read the sleeps it took. A poller that stops advancing fails
+    the test instead of hanging it. The live-XNAT tier keeps real time.
+    """
+    clock = HistoryClock()
+    if request.node.get_closest_marker("integration"):
+        return clock
+    from xnatctl.services import experiment_history
+
+    def sleep(seconds: float) -> None:
+        clock.sleeps.append(seconds)
+        clock.now += seconds
+        if len(clock.sleeps) > 10_000:
+            raise AssertionError("the history poller is not advancing its clock")
+
+    monkeypatch.setattr(experiment_history, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(experiment_history, "sleep", sleep)
+    return clock
 
 
 @pytest.fixture(autouse=True)

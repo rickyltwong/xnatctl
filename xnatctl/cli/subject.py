@@ -39,6 +39,7 @@ from xnatctl.core.validation import (
     validate_xnat_label,
 )
 from xnatctl.models.hierarchy import SubjectRef
+from xnatctl.services.experiment_history import UnconfirmedChangeError
 from xnatctl.services.hierarchy import HierarchyService
 from xnatctl.services.subjects import SubjectService
 
@@ -164,6 +165,7 @@ class _RenameRun:
     renamed: dict[str, str] = field(default_factory=dict)
     merged: dict[str, str] = field(default_factory=dict)
     skipped: list[tuple[str, str]] = field(default_factory=list)
+    stopped: tuple[str, str] | None = None
 
     def apply(self, label: str, target: str, description: str | None = None) -> None:
         invalid_reason = _validate_rename_target(target)
@@ -201,6 +203,9 @@ class _RenameRun:
                 click.echo(
                     f"  Merged {label} -> {target} ({result['experiments_moved']} experiments){desc}"
                 )
+        except UnconfirmedChangeError as e:
+            self.stopped = (label, str(e))
+            raise
         except Exception as e:
             logger.exception(
                 "Merging subject %s into %s failed", label, target, extra={FILE_ONLY_ATTR: True}
@@ -311,6 +316,11 @@ def _print_rename_report(run: _RenameRun) -> None:
         click.echo(f"\nSkipped ({len(run.skipped)}):")
         for label, reason in run.skipped:
             click.echo(f"  {label}: {reason}")
+
+    if run.stopped is not None:
+        label, reason = run.stopped
+        click.echo(f"\nStopped at {label}, so no later subject was changed: {reason}", err=True)
+        return
 
     if not run.dry_run:
         print_success(
@@ -612,11 +622,16 @@ def subject_rename(
         current_labels={s["label"] for s in subjects},
     )
 
-    if patterns_file:
-        _rename_by_patterns_file(run, subjects, patterns_file)
-    elif mapping:
-        _rename_by_mapping(run, mapping)
-    elif pattern and to_template:
-        _rename_by_pattern(run, subjects, pattern, to_template)
+    try:
+        if patterns_file:
+            _rename_by_patterns_file(run, subjects, patterns_file)
+        elif mapping:
+            _rename_by_mapping(run, mapping)
+        elif pattern and to_template:
+            _rename_by_pattern(run, subjects, pattern, to_template)
+    except UnconfirmedChangeError:
+        pass
 
     _print_rename_report(run)
+    if run.stopped is not None:
+        raise SystemExit(1)
