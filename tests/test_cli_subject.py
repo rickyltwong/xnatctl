@@ -11,6 +11,7 @@ from conftest import AuthenticatedCLI, config_seam, core_config_seam, make_respo
 from xnatctl.cli.main import cli
 from xnatctl.core.config import Config, Profile
 from xnatctl.core.exceptions import ResourceNotFoundError, ServerError
+from xnatctl.services.experiment_history import UnconfirmedChangeError
 
 
 @pytest.fixture
@@ -886,6 +887,42 @@ class TestSubjectRename:
         mock_merge.assert_called_once_with(
             project="TESTPROJ", source_label="SUB001", target_label="SUB002", dry_run=False
         )
+
+    def test_an_unconfirmed_merge_stops_the_batch_and_exits_nonzero(
+        self, runner: CliRunner, tmp_path
+    ) -> None:
+        client = _mock_client()
+        mapping_file = tmp_path / "mapping.json"
+        mapping_file.write_text(json.dumps({"SUB001": "SUB002", "SUB002": "SUB003"}))
+        client.get_json.return_value = {
+            "ResultSet": {
+                "Result": [
+                    {"ID": "XNAT_S001", "label": "SUB001"},
+                    {"ID": "XNAT_S002", "label": "SUB002"},
+                    {"ID": "XNAT_S003", "label": "SUB003"},
+                ]
+            }
+        }
+        unconfirmed = UnconfirmedChangeError(
+            "merge", "subject change of E1 is not confirmed finished after 14400s"
+        )
+
+        with core_config_seam(_mock_config()):
+            with config_seam(_mock_config()):
+                with patch("xnatctl.cli.common.XNATClient", return_value=client):
+                    with patch(
+                        "xnatctl.cli.subject.SubjectService.merge_subjects",
+                        side_effect=unconfirmed,
+                    ) as mock_merge:
+                        result = runner.invoke(
+                            cli,
+                            ["subject", "rename", "-P", "TESTPROJ", "--mapping", str(mapping_file)],
+                        )
+
+        assert result.exit_code == 1
+        mock_merge.assert_called_once()
+        assert "Stopped at SUB001, so no later subject was changed" in result.output
+        assert "Renamed: 0, Merged: 0" not in result.output
 
     def test_rename_mapping_skips_missing_and_same_label(self, runner: CliRunner, tmp_path) -> None:
         client = _mock_client()

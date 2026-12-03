@@ -10,6 +10,33 @@ All notable changes to this project will be documented in this file.
   (`ExamUploadResult.outcome`, returned by `ExamUploadService`) now gives its
   value, such as `complete`, instead of `ExamOutcome.COMPLETE`. Comparisons,
   `.value` and JSON output are unchanged.
+- `session normalize-labels` now stops when it cannot confirm that a rename
+  finished: the rename is still running after about 4 hours, no workflow
+  for it shows in the session's XNAT history within 2 minutes after the
+  request returns (less if the request took nearly 4 hours), or that
+  history cannot be read. It used to report such a rename as failed and
+  start the next one, which could reuse the label the first rename was
+  still vacating. It now lists the rename as not confirmed and the renames
+  it did not start, and exits 1; run it again once XNAT finishes.
+- When `subject rename` merges into an existing subject, it no longer
+  resends a session's subject change after a timeout or server error. A
+  proxy timeout during the anonymization XNAT re-runs after a subject
+  change, which can take most of an hour, made xnatctl send the change
+  again and could start a second anonymization over the same files. Each
+  change is now confirmed from the session's XNAT history, together with
+  that anonymization. A failed anonymization now keeps the source subject
+  even when XNAT answered 200. XNAT records that anonymization only when it
+  ends, so if the reply to a change is lost, xnatctl waits for that record;
+  where XNAT does not re-run it (an experiment that is not an image
+  session, or the site setting `rerunProjectAnonOnRename` off), a lost
+  reply is never confirmed. If a change cannot be confirmed finished,
+  because it is still running after about 4 hours, no workflow for it
+  appears within 2 minutes after the request returns (less if the request
+  took nearly 4 hours), or its history cannot be read, the command stops
+  without changing any later subject and exits 1.
+- Renames from `session normalize-labels` and subject changes from a
+  `subject rename` merge carry an event reason, `xnatctl rename <id>` or
+  `xnatctl merge <id>`, which XNAT shows in the session's history.
 
 ## 0.7.1 - 2026-11-26
 

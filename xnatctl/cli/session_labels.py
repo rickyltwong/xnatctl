@@ -88,6 +88,17 @@ def session_normalize_labels(
         click.echo(f"\nFailed ({len(result['failed'])}):", err=True)
         for f in result["failed"]:
             click.echo(f"  {f['old_label']} -> {f['new_label']}: {f['error']}", err=True)
+    for r in result["unconfirmed"]:
+        click.echo("\nNot confirmed finished on XNAT, so the run stopped:", err=True)
+        click.echo(f"  {r['old_label']} -> {r['new_label']}: {r['error']}", err=True)
+    if result["not_started"]:
+        click.echo(
+            f"\nNot started ({len(result['not_started'])}); run again once XNAT finishes:",
+            err=True,
+        )
+        for r in result["not_started"]:
+            click.echo(f"  {r['old_label']} -> {r['new_label']}", err=True)
+    if result["failed"] or result["unconfirmed"]:
         raise SystemExit(1)
 
     print_success(f"Renamed {result['renamed']} experiment label(s), skipped {len(skipped)}")
