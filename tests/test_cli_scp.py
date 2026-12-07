@@ -133,15 +133,26 @@ class TestScpCreate:
         authenticated_cli.client.post.assert_not_called()
 
     def test_create_invalid_ae_title_rejected(self, authenticated_cli: AuthenticatedCLI) -> None:
+        authenticated_cli.client.get_json.side_effect = [
+            {"dicomObjectIdentifier": "Default..."},
+            [],
+        ]
+        authenticated_cli.client.post.return_value = make_response({**SAMPLE_SCP, "id": 2})
+
         result = authenticated_cli.invoke(
             ["scp", "create", "--ae-title", "", "--port", "18104", "--yes"]
         )
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "AE Title" in result.output and "cannot be empty" in result.output
         authenticated_cli.client.post.assert_not_called()
 
     def test_create_unknown_identifier_rejected(self, authenticated_cli: AuthenticatedCLI) -> None:
-        authenticated_cli.client.get_json.return_value = {"dicomObjectIdentifier": "Default..."}
+        authenticated_cli.client.get_json.side_effect = [
+            {"dicomObjectIdentifier": "Default..."},
+            [],
+        ]
+        authenticated_cli.client.post.return_value = make_response({**SAMPLE_SCP, "id": 2})
 
         result = authenticated_cli.invoke(
             [
@@ -157,17 +168,23 @@ class TestScpCreate:
             ]
         )
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "Unknown DICOM object identifier 'bogus'" in result.output
         authenticated_cli.client.post.assert_not_called()
 
     def test_create_prompt_abort_no_mutation(self, authenticated_cli: AuthenticatedCLI) -> None:
-        authenticated_cli.client.get_json.return_value = {"dicomObjectIdentifier": "Default..."}
+        authenticated_cli.client.get_json.side_effect = [
+            {"dicomObjectIdentifier": "Default..."},
+            [],
+        ]
+        authenticated_cli.client.post.return_value = make_response({**SAMPLE_SCP, "id": 2})
 
         result = authenticated_cli.invoke(
             ["scp", "create", "--ae-title", "TESTSCP", "--port", "18104"], input="n\n"
         )
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "Aborted!" in result.output
         authenticated_cli.client.post.assert_not_called()
 
 
@@ -248,7 +265,11 @@ class TestScpEnableDisable:
         assert "DRY-RUN" in result.output
 
     def test_disable_prompt_abort_no_mutation(self, authenticated_cli: AuthenticatedCLI) -> None:
+        authenticated_cli.client.get_json.return_value = SAMPLE_SCP
+        authenticated_cli.client.put.return_value = make_response({**SAMPLE_SCP, "enabled": False})
+
         result = authenticated_cli.invoke(["scp", "disable", "1"], input="n\n")
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "Aborted!" in result.output
         authenticated_cli.client.put.assert_not_called()

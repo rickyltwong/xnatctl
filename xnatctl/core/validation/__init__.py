@@ -9,8 +9,7 @@ of which submodule actually defines it:
   local filesystem path validation.
 * :mod:`xnatctl.core.validation.identifiers` -- XNAT identifier/label and
   DICOM AE-title validation.
-* :mod:`xnatctl.core.validation.network` -- server URL, port, timeout, and
-  worker-count validation.
+* :mod:`xnatctl.core.validation.network` -- server URL and port validation.
 
 This module itself owns only the batch/compound validators that build on
 those primitives: :func:`validate_regex_pattern`, :func:`validate_scan_ids_input`,
@@ -46,9 +45,7 @@ from xnatctl.core.validation.network import (
     MIN_PORT,
     validate_port,
     validate_server_url,
-    validate_timeout,
     validate_url_or_none,
-    validate_workers,
 )
 from xnatctl.core.validation.paths import (
     ALLOWED_ARCHIVE_EXTENSIONS,
@@ -98,9 +95,7 @@ __all__ = [
     "validate_server_url",
     "validate_session_id",
     "validate_subject_id",
-    "validate_timeout",
     "validate_url_or_none",
-    "validate_workers",
     "validate_xnat_identifier",
     "validate_xnat_label",
     "validate_xnat_resource_label",

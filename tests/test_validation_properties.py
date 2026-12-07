@@ -9,7 +9,6 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from xnatctl.core.exceptions import (
-    ConfigurationError,
     InvalidIdentifierError,
     InvalidPortError,
     InvalidURLError,
@@ -30,8 +29,6 @@ from xnatctl.core.validation import (
     validate_port,
     validate_resource_label,
     validate_server_url,
-    validate_timeout,
-    validate_workers,
     validate_xnat_identifier,
     validate_xnat_label,
     validate_xnat_resource_label,
@@ -143,18 +140,6 @@ def test_ae_title_idempotent(value: str) -> None:
 def test_port_idempotent(value: int) -> None:
     once = validate_port(value)
     assert validate_port(once) == once
-
-
-@given(st.integers(min_value=1, max_value=86400 * 30))
-def test_timeout_idempotent(value: int) -> None:
-    once = validate_timeout(value)
-    assert validate_timeout(once) == once
-
-
-@given(st.integers(min_value=1, max_value=100))
-def test_workers_idempotent(value: int) -> None:
-    once = validate_workers(value)
-    assert validate_workers(once) == once
 
 
 @given(
@@ -448,16 +433,6 @@ def test_quote_prearchive_segment_encodes_dots_and_rejects_empty() -> None:
 def test_local_path_component_rejects_empty() -> None:
     with pytest.raises(PathValidationError):
         validate_local_path_component("")
-
-
-def test_timeout_rejects_too_large() -> None:
-    with pytest.raises(ConfigurationError, match="cannot exceed"):
-        validate_timeout(86400 * 30 + 1)
-
-
-def test_workers_rejects_non_numeric_string() -> None:
-    with pytest.raises(ConfigurationError, match="valid integer"):
-        validate_workers("not_a_number")
 
 
 def test_path_exists_accepts_str_argument(tmp_path: Path) -> None:

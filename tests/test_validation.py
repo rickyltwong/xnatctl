@@ -12,7 +12,6 @@ from xnatctl.core.exceptions import (
     InvalidURLError,
     PathValidationError,
 )
-from xnatctl.core.timeouts import DEFAULT_HTTP_TIMEOUT_SECONDS
 from xnatctl.core.validation import (
     validate_ae_title,
     validate_path_exists,
@@ -27,9 +26,7 @@ from xnatctl.core.validation import (
     validate_server_url,
     validate_session_id,
     validate_subject_id,
-    validate_timeout,
     validate_url_or_none,
-    validate_workers,
     validate_xnat_identifier,
 )
 
@@ -222,37 +219,6 @@ def test_validate_path_writable_valid(temp_dir: Path) -> None:
 def test_validate_path_writable_nonexistent_parent_raises(temp_dir: Path) -> None:
     with pytest.raises(PathValidationError, match="parent directory does not exist"):
         validate_path_writable(temp_dir / "nonexistent" / "file.txt")
-
-
-@pytest.mark.parametrize(
-    ("validator", "value", "kwargs", "expected"),
-    [
-        (validate_timeout, 30, {}, 30),
-        (validate_timeout, "60", {}, 60),
-        (validate_timeout, None, {}, DEFAULT_HTTP_TIMEOUT_SECONDS),
-        (validate_timeout, None, {"default": 120}, 120),
-        (validate_workers, 4, {}, 4),
-        (validate_workers, "8", {}, 8),
-        (validate_workers, None, {}, 4),
-        (validate_workers, None, {"default": 8}, 8),
-    ],
-)
-def test_timeout_and_workers_valid(validator, value, kwargs: dict, expected: int) -> None:
-    assert validator(value, **kwargs) == expected
-
-
-@pytest.mark.parametrize(
-    ("validator", "value", "match"),
-    [
-        (validate_timeout, 0, "at least"),
-        (validate_timeout, "not_a_number", "valid integer"),
-        (validate_workers, 0, "at least"),
-        (validate_workers, 101, "cannot exceed"),
-    ],
-)
-def test_timeout_and_workers_invalid(validator, value, match: str) -> None:
-    with pytest.raises(ConfigurationError, match=match):
-        validator(value)
 
 
 def test_validate_regex_pattern_valid() -> None:

@@ -507,7 +507,8 @@ class TestContainerLaunch:
 
         result = authenticated_cli.invoke(["container", "launch", "999"])
 
-        assert result.exit_code != 0
+        assert result.exit_code == 5
+        assert "wrapper not found: 999" in result.output
         authenticated_cli.client.post.assert_not_called()
 
     def test_launch_nonexistent_project_rejected_before_post(
@@ -523,20 +524,42 @@ class TestContainerLaunch:
         assert result.exit_code != 0
         authenticated_cli.client.post.assert_not_called()
 
+    @staticmethod
+    def _launch_succeeds(authenticated_cli: AuthenticatedCLI) -> None:
+        authenticated_cli.client.get_json.side_effect = _dispatch_get_json(
+            {"/xapi/commands": [SAMPLE_COMMAND]}
+        )
+        authenticated_cli.client.get.return_value = make_response(PROJECT_FOUND)
+        authenticated_cli.client.post.return_value = make_response(
+            {
+                "status": "success",
+                "params": {"greeting": "bye"},
+                "command-id": 12,
+                "wrapper-id": 34,
+                "workflow-id": "1",
+            }
+        )
+
     def test_launch_duplicate_param_key_rejected(self, authenticated_cli: AuthenticatedCLI) -> None:
+        self._launch_succeeds(authenticated_cli)
+
         result = authenticated_cli.invoke(
             ["container", "launch", "34", "--param", "greeting=hi", "--param", "greeting=bye"]
         )
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "--param 'greeting' was given more than once." in result.output
         authenticated_cli.client.post.assert_not_called()
 
     def test_launch_param_without_equals_rejected(
         self, authenticated_cli: AuthenticatedCLI
     ) -> None:
+        self._launch_succeeds(authenticated_cli)
+
         result = authenticated_cli.invoke(["container", "launch", "34", "--param", "greeting"])
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "--param 'greeting' is not in KEY=VALUE form." in result.output
         authenticated_cli.client.post.assert_not_called()
 
     def test_launch_experiment_conflicting_with_param_rejected(

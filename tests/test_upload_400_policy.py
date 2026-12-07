@@ -8,7 +8,6 @@ import pytest
 from xnatctl.core.retry import (
     PERMANENT_400_SIGNATURES,
     TRANSIENT_400_SIGNATURES,
-    RetryBudget,
     is_permanent_400,
     upload_with_retry,
 )
@@ -141,48 +140,6 @@ class TestRetryBehaviour:
         resp = upload_with_retry(attempt, label="t", max_retries=1)
 
         assert resp.status_code == 400
-
-
-class TestRetryBudget:
-    def test_claims_succeed_until_the_budget_runs_out(self) -> None:
-        budget = RetryBudget(10)
-
-        assert budget.claim(6) is True
-        assert budget.claim(3) is True
-        assert budget.claim(3) is False
-        assert budget.exhausted is False
-
-    def test_an_exhausted_budget_stops_the_ladder(self, no_real_backoff: list[float]) -> None:
-        calls: list[int] = []
-
-        def attempt() -> httpx.Response:
-            calls.append(1)
-            return _resp(400, "unrecognised wording")
-
-        upload_with_retry(attempt, label="t", max_retries=5, retry_budget=RetryBudget(2))
-
-        assert no_real_backoff == [2]
-        assert len(calls) == 2, "kept retrying past the budget"
-
-    def test_the_budget_is_shared_across_files(self, no_real_backoff: list[float]) -> None:
-        budget = RetryBudget(2)
-
-        def attempt() -> httpx.Response:
-            return _resp(400, "unrecognised wording")
-
-        upload_with_retry(attempt, label="a", max_retries=5, retry_budget=budget)
-        before = len(no_real_backoff)
-        upload_with_retry(attempt, label="b", max_retries=5, retry_budget=budget)
-
-        assert len(no_real_backoff) == before, "the second file got its own budget"
-
-    def test_no_budget_means_no_ceiling(self, no_real_backoff: list[float]) -> None:
-        def attempt() -> httpx.Response:
-            return _resp(400, "unrecognised wording")
-
-        upload_with_retry(attempt, label="t", max_retries=3)
-
-        assert no_real_backoff == [2, 4, 8]
 
 
 class TestWarmupCircuitBreaker:

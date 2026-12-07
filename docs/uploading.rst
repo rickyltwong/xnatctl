@@ -477,7 +477,7 @@ reliable on servers where the import request can return before the session is
 fully available in the archive.
 
 You can disable the wait (fail fast) or tune the timeout with ``--wait``. The
-default is ``--wait 900`` (15 minutes). Set ``--wait 0`` to skip waiting entirely:
+default is ``--wait 14400`` (4 hours). Set ``--wait 0`` to skip waiting entirely:
 
 .. code-block:: console
 

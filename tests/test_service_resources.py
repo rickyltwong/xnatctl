@@ -250,6 +250,19 @@ class TestResourceUploadFile:
         headers = mock_client.put.call_args[1]["headers"]
         assert headers["Content-Type"] == "application/zip"
 
+    @pytest.mark.parametrize("name", ["bundle.tar", "bundle.tgz", "bundle.tar.gz", "B.TAR.GZ"])
+    def test_upload_file_tar_content_type(
+        self, service: ResourceService, mock_client: MagicMock, tmp_path: Path, name: str
+    ) -> None:
+        test_file = tmp_path / name
+        test_file.write_bytes(b"fake")
+        mock_client.put.return_value = make_response("", content_type="text/plain")
+
+        service.upload_file("E001", "DATA", test_file)
+
+        headers = mock_client.put.call_args[1]["headers"]
+        assert headers["Content-Type"] == "application/x-tar"
+
     def test_upload_file_extract_flag(
         self, service: ResourceService, mock_client: MagicMock, tmp_path: Path
     ) -> None:
