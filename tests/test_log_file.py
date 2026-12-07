@@ -715,15 +715,16 @@ class TestCliActivation:
         assert not config_path.exists()
 
     def test_no_source_means_no_file(
-        self, tmp_path: Path, runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+        self, runner: CliRunner, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.delenv("XNATCTL_LOG_FILE", raising=False)
-        path = tmp_path / "diag.log"
         with config_seam(Config()):
             result = runner.invoke(cli, ["__probe_log_file__"])
 
         assert result.exit_code == 0, result.output
-        assert not path.exists()
+        assert not [
+            h for h in logging.getLogger().handlers if isinstance(h, _JsonLinesFileHandler)
+        ], "a diagnostics file was opened with no flag, env var or config key asking for one"
 
 
 @pytest.mark.usefixtures("clean_root")

@@ -2,6 +2,99 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.8.0 - 2026-12-07
+
+**Breaking**
+
+- In the Python API, the `archive_workers` argument of
+  `UploadService.upload_dicom_parallel` is deprecated. It has done nothing
+  since 0.0.2: each upload worker builds its own batch's archive, so
+  `upload_workers` sets both. Passing it now emits a `DeprecationWarning`; it
+  is removed in a later minor release. Drop the argument; uploads are
+  unchanged.
+- Removed from the Provisional library surface, none of them used by any
+  command: `validate_timeout` and `validate_workers` (from `xnatctl.core`,
+  `xnatctl.core.validation` and `xnatctl.core.validation.network`), and
+  `RetryBudget` with the `retry_budget` argument of `upload_with_retry`
+  (from `xnatctl.core.retry`). xnatctl never built a `RetryBudget`, so
+  uploads retry as before.
+
+**Fixes**
+
+- `project transfer --workers`/`-w` now sets how many scans of an experiment
+  transfer in parallel. The flag was accepted and ignored, as was the
+  profile's `workers`: every transfer used the config file's `scan_workers`,
+  or 4. The flag now overrides `scan_workers`; without it, a `scan_workers`
+  set in the `--config` file applies, then the profile's `workers`, then 4.
+  A file from `project transfer-init` sets `scan_workers: 4`; delete that
+  line to use the profile's `workers`. A value below 1 is a usage error
+  (exit 2).
+- `resource upload` of a `.tar.gz` file now sends it as `application/x-tar`,
+  as it already did for `.tar` and `.tgz`, instead of
+  `application/octet-stream`.
+- The docs gave the `session upload-exam --wait` default as 900 seconds (15
+  minutes). It has been 14400 (4 hours) since 0.2.10, as `--help` shows; the
+  docs now say so.
+- In the Python API, `str()` of an exam upload's outcome
+  (`ExamUploadResult.outcome`, returned by `ExamUploadService`) now gives its
+  value, such as `complete`, instead of `ExamOutcome.COMPLETE`. Comparisons,
+  `.value` and JSON output are unchanged.
+- `session normalize-labels` now stops when it cannot confirm that a rename
+  finished: the rename is still running after about 4 hours, no workflow
+  for it shows in the session's XNAT history within 2 minutes after the
+  request returns (less if the request took nearly 4 hours), or that
+  history cannot be read. It used to report such a rename as failed and
+  start the next one, which could reuse the label the first rename was
+  still vacating. It now lists the rename as not confirmed and the renames
+  it did not start, and exits 1; run it again once XNAT finishes.
+- When `subject rename` merges into an existing subject, it no longer
+  resends a session's subject change after a timeout or server error. A
+  proxy timeout during the anonymization XNAT re-runs after a subject
+  change, which can take most of an hour, made xnatctl send the change
+  again and could start a second anonymization over the same files. Each
+  change is now confirmed from the session's XNAT history, together with
+  that anonymization. A failed anonymization now keeps the source subject
+  even when XNAT answered 200. XNAT records that anonymization only when it
+  ends, so if the reply to a change is lost, xnatctl waits for that record;
+  where XNAT does not re-run it (an experiment that is not an image
+  session, or the site setting `rerunProjectAnonOnRename` off), a lost
+  reply is never confirmed. If a change cannot be confirmed finished,
+  because it is still running after about 4 hours, no workflow for it
+  appears within 2 minutes after the request returns (less if the request
+  took nearly 4 hours), or its history cannot be read, the command stops
+  without changing any later subject and exits 1.
+- Renames from `session normalize-labels` and subject changes from a
+  `subject rename` merge carry an event reason, `xnatctl rename <id>` or
+  `xnatctl merge <id> from <source subject ID>`, which XNAT shows in the
+  session's history.
+- A `subject rename` merge that fails is now listed under `Failed`, and the
+  command exits 1 after trying the other subjects. It used to be listed
+  under `Skipped` with exit 0, so a cron job or script could not tell that
+  a merge had failed.
+- When a `subject rename` merge stopped or failed after moving some
+  sessions, it kept the source subject, but the next run found it empty
+  (or moved the rest) and deleted it without checking that the earlier
+  moves, and the anonymization XNAT re-runs after each, had finished. A
+  merge now first finds the earlier moves off its source among the
+  target's sessions, by their event reason, and reads their XNAT history.
+  Until each move and its anonymization show complete, it changes nothing,
+  keeps the source, lists the merge as failed with the reason, and exits 1.
+  A move or anonymization that failed, or one XNAT does not anonymize at
+  all (not an image session, or `rerunProjectAnonOnRename` off), never
+  shows complete, so that source is kept until you delete it. Only moves
+  that carry the new event reason and whose session is still in the
+  target are found: before the first run of this release, check any
+  source subject an earlier merge left behind.
+- A pip install now requires pydicom 3.0.1 or later. Under pydicom 3.0.0,
+  the first DICOM-reading command run from a fresh home directory
+  downloaded pydicom's example files from GitHub into `~/.pydicom`.
+- xnatctl no longer depends on python-dotenv, which it never used.
+- `-o`, `-q`, `-v`, `--no-color` and `--no-headers` given on `admin plugins`
+  or `session vars` now apply to the subcommand after them, as they already
+  did when given before the command group: `xnatctl admin plugins -o json
+  show ID` prints JSON. They were ignored before. `session vars set` writes
+  only status lines, to stderr, so `-o` does not change its output.
+
 ## 0.7.1 - 2026-11-26
 
 **Fixes**
