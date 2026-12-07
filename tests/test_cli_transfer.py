@@ -430,6 +430,19 @@ class TestTransferWorkers:
         assert result.exit_code == 0, result.output
         assert mock_orch_cls.call_args.kwargs["config"].scan_workers == 2
 
+    def test_profile_workers_apply_when_the_config_file_omits_scan_workers(
+        self, authenticated_cli: AuthenticatedCLI, tmp_path
+    ) -> None:
+        authenticated_cli.ctx.config.profiles["default"].workers = 6
+        config = tmp_path / "transfer.yaml"
+        config.write_text("source_project: SRC\ndest_project: DST\n")
+        result, mock_orch_cls, _ = self._invoke(
+            authenticated_cli, tmp_path, ["--config", str(config)]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert mock_orch_cls.call_args.kwargs["config"].scan_workers == 6
+
     def test_profile_workers_apply_without_flag_or_config_value(
         self, authenticated_cli: AuthenticatedCLI, tmp_path
     ) -> None:
