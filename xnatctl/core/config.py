@@ -459,6 +459,7 @@ class Config:
             Profile configuration.
 
         Raises:
+            NoConfigurationError: If no profiles are configured at all.
             ProfileNotFoundError: If profile doesn't exist.
         """
         if not self.profiles:

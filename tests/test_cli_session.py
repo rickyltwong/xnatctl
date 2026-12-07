@@ -1209,6 +1209,31 @@ class TestSessionVarsSet:
         authenticated_cli.client.put.assert_called_once()
         authenticated_cli.client.whoami.assert_called_once_with()
 
+    @pytest.mark.parametrize(("flags", "colored"), [([], True), (["--no-color"], False)])
+    def test_group_no_color_flag_reaches_set(
+        self,
+        authenticated_cli: AuthenticatedCLI,
+        monkeypatch: pytest.MonkeyPatch,
+        flags: list[str],
+        colored: bool,
+    ) -> None:
+        from xnatctl.core import output
+
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.delenv("CLICOLOR", raising=False)
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.setattr(output.err_console, "_force_terminal", True)
+        authenticated_cli.client.get_json.return_value = _resolved_experiment_document()
+        authenticated_cli.client.put.return_value = MagicMock(status_code=200)
+
+        result = authenticated_cli.invoke(
+            ["session", "vars", *flags, "set", "-E", "XNAT_E00001", "studytag=phase1", "--yes"]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Set 1 variable(s) on session XNAT_E00001" in result.stderr
+        assert ("\x1b[" in result.stderr) is colored
+
     def test_set_single_pair(self, authenticated_cli: AuthenticatedCLI) -> None:
         authenticated_cli.client.get_json.return_value = _resolved_experiment_document()
         authenticated_cli.client.put.return_value = MagicMock(status_code=200)
