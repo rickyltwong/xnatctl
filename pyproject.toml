@@ -1,6 +1,6 @@
 [project]
 name = "xnatctl"
-version = "0.7.1"
+version = "0.8.0"
 description = "Modern CLI for XNAT neuroimaging server administration"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -30,9 +30,8 @@ dependencies = [
     "pyyaml>=6.0",
     "rich>=13.0.0",
     "pydantic>=2.0.0",
-    "python-dotenv>=1.0.0",
     "defusedxml>=0.7.1",
-    "pydicom>=3.0.0",
+    "pydicom>=3.0.1",
     "pynetdicom>=2.0.0",
     "keyring>=24",
     "packaging>=24.2",
@@ -190,6 +189,10 @@ pythonpath = ["tests"]
 # fixtures it sets up reach only loopback (pytest-socket): a test that reached
 # a real server would log in to it with the developer's credentials.
 addopts = "-q --tb=short -m 'not integration' --allow-hosts=127.0.0.1,::1"
+# No test has an async fixture. Set to pytest-asyncio's announced future
+# default, which every supported version accepts, so its unset-option warning
+# stays out of the run.
+asyncio_default_fixture_loop_scope = "function"
 # NOTE: use the ini options, not `--strict-markers`/`--strict-config` in
 # addopts. Under pytest 9 those flags are only honoured on the command line and
 # are silently ignored from addopts (verified against pytest 9.0.2).

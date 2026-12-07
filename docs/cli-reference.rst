@@ -31,6 +31,9 @@ and ``api``) accept these common options:
    * - ``--no-headers``
      - Omit the header line/row from ``table`` and ``tsv`` output. Ignored by
        ``json`` and ``--quiet``, which have no header.
+   * - ``--no-color``
+     - Plain-text output with no color or styling. ``NO_COLOR`` or
+       ``CLICOLOR=0`` in the environment does the same.
    * - ``--quiet`` / ``-q``
      - Suppress non-essential output; print only IDs.
    * - ``--verbose`` / ``-v``
@@ -38,12 +41,21 @@ and ``api``) accept these common options:
    * - ``--help``
      - Show the help message for any command or sub-command.
 
-These options are command-level options and should be passed after the
-sub-command path. For example:
+Pass these options after the sub-command path. For example:
 
 .. code-block:: console
 
    $ xnatctl project list --output json
+
+Except ``--help``, which shows help for the level it is given at, they
+are also accepted before it, on ``xnatctl`` itself, and on the two command
+groups that take them (``admin plugins`` and ``session vars``). When the
+same option is given at more than one level, the one nearest the command
+wins:
+
+.. code-block:: console
+
+   $ xnatctl -o json admin plugins -o tsv show containers   # prints TSV
 
 .. note::
 
@@ -392,6 +404,54 @@ a ``match`` regex, and a ``to`` template where ``{project}`` and ``{1}``,
 
    The ``rename`` command supports merging: if the target label already exists,
    xnatctl moves experiments from the source into the target rather than failing.
+   Each move is confirmed from the session's XNAT history, including any
+   anonymization XNAT re-runs after it, waiting about 4 hours at most. If a
+   move cannot be confirmed finished, the command stops without changing
+   later subjects and exits 1. XNAT records that anonymization only when it
+   ends, and decides during the move whether to run it, so if the reply to
+   a move is lost, xnatctl waits for that record. A merge that fails is
+   listed under ``Failed``; the command goes on with the other subjects,
+   then exits 1.
+
+   A run can stop or fail after moving some sessions; it then keeps the
+   source subject. Each move carries the event reason
+   ``xnatctl merge <id> from <source subject ID>``, so before a later merge
+   of that source moves anything, it finds the earlier moves among the
+   target's sessions and checks each one's history: the move and the
+   anonymization XNAT re-ran after it must both show complete. Until they
+   do, the merge changes nothing, keeps the source, lists the merge under
+   ``Failed`` with the reason, and exits 1. A move or anonymization that
+   failed never shows complete: check the session in XNAT, move any
+   sessions left on the source yourself, then delete the empty source
+   with ``xnatctl subject delete``. Only moves that carry this reason and
+   whose session is still in the target are found; a move made by an
+   earlier xnatctl release carries no such reason, so before the first run
+   of a new release, check any source subject an earlier merge left
+   behind.
+
+.. _rename-known-limits:
+
+Known limits of ``subject rename`` and ``session normalize-labels``:
+
+- A rename that does not merge is not confirmed. ``subject rename`` sends
+  it as an ordinary request, with no event reason, may send it again after
+  a timeout or a server error, and takes XNAT's reply as the result.
+- XNAT re-runs the anonymization after a move only for image sessions, and
+  only while the site setting ``rerunProjectAnonOnRename`` is on. Where it
+  does not, a move whose reply is lost is never confirmed: the command waits
+  about 4 hours from sending the move, then stops and exits 1. Once a run
+  has stopped or failed after moving such a session, no later run can see
+  that the move finished, so each keeps the source subject; handle it as
+  for a failed move, above.
+- A 503 sent before XNAT runs a merge's move or a ``normalize-labels``
+  rename stops the run about 2 minutes later: no workflow for the change
+  appears in the session's history, and xnatctl does not send it again.
+  This is deliberate. A proxy can also send a 503 after it forwarded the
+  request, and xnatctl cannot tell the two apart, so it treats every 503 as
+  a change XNAT may be making: sending it again, or starting the next one,
+  could race it (in ``normalize-labels``, a rename to a label another
+  rename is vacating). Run the command again once XNAT's history shows no
+  change still running.
 
 session
 -------
@@ -487,7 +547,7 @@ attaching resources.
      - Description
    * - ``--wait SECONDS``
      - Seconds to wait for the session to appear in the archive (default:
-       ``900``). Set to ``0`` to skip waiting.
+       ``14400``, 4 hours). Set to ``0`` to skip waiting.
 
 Upload via DICOM C-STORE:
 
@@ -538,6 +598,16 @@ Normalize a project's experiment labels, previewing first:
    and two experiments that would compute the same target label are both
    refused rather than either one being renamed. For subject renames, use
    ``subject rename``.
+
+   Renames run one at a time. Each is confirmed from the session's XNAT
+   history, waiting about 4 hours at most. If a rename cannot be confirmed
+   finished, the command stops, lists the renames it did not start, and
+   exits 1. Run it again once XNAT finishes. When XNAT re-runs the
+   project's anonymization during a rename, it completes the rename even
+   if that anonymization fails, and xnatctl cannot see the failure; check
+   the session's history in XNAT if that matters. A 503 sent before XNAT
+   runs a rename stops the run about 2 minutes later; see the
+   :ref:`known limits <rename-known-limits>`.
 
 For detailed transfer workflows, see :doc:`downloading` and :doc:`uploading`.
 

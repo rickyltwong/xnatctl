@@ -151,7 +151,9 @@ project transfer
    * - ``--yes`` / ``-y``
      - Skip confirmation prompt
    * - ``--workers N`` / ``-w N``
-     - Number of parallel workers (default: 4, use 1 for sequential)
+     - Parallel scan transfers within an experiment; overrides ``scan_workers``
+       in the config file. Without it: the file's ``scan_workers``, else the
+       profile's ``workers``, else 4. Use 1 for sequential
 
 The command outputs a summary with counts of synced, failed, and skipped
 subjects and experiments. It exits with status 1 if any transfers failed.
@@ -266,8 +268,10 @@ Configuration fields
      - ``true``
      - Run two-tier verification after each experiment transfer
    * - ``scan_workers``
-     - ``4``
-     - Number of parallel workers for per-scan transfers within an experiment
+     - profile's ``workers``, else ``4``
+     - Number of parallel workers for per-scan transfers within an experiment.
+       ``--workers`` overrides it. ``project transfer-init`` writes ``scan_workers: 4``;
+       delete that line to use the profile's ``workers``
 
 Filtering
 ~~~~~~~~~

@@ -125,8 +125,9 @@ def is_permanent_400(body: str) -> bool:
     * allowlist: an unrecognised 400 fails immediately. A new transient message
       turns uploads that currently succeed into failures.
 
-    Slow is recoverable; spuriously refusing a good upload is not. The retry
-    budget bounds the slow case, so drift degrades rather than breaks.
+    Slow is recoverable; spuriously refusing a good upload is not. Each upload's
+    retry ladder stops after ``max_retries`` retries, which bounds the slow
+    case, so drift degrades rather than breaks.
     """
     if not body:
         return False
@@ -143,38 +144,6 @@ def is_retryable_status(status_code: int) -> bool:
     Non-retryable: 2xx (success), 401/403 (auth), other 4xx (client error).
     """
     return status_code in UPLOAD_RETRYABLE_STATUS_CODES
-
-
-class RetryBudget:
-    """A ceiling on total backoff across one upload operation.
-
-    The signature lists above are read off one XNAT version; a future release
-    can word things differently, and an unrecognised permanent 400 would then
-    be retried on every file again. This bounds that worst case regardless of
-    what the server says: once the operation has spent its budget sleeping,
-    further retries are abandoned and the failures reported.
-    """
-
-    __slots__ = ("_lock", "_remaining", "_total")
-
-    def __init__(self, seconds: float = 900.0) -> None:
-        self._total = seconds
-        self._remaining = seconds
-        self._lock = threading.Lock()
-
-    def claim(self, seconds: float) -> bool:
-        """Reserve a backoff sleep. False when the budget is exhausted."""
-        with self._lock:
-            if self._remaining < seconds:
-                return False
-            self._remaining -= seconds
-            return True
-
-    @property
-    def exhausted(self) -> bool:
-        """Whether any budget remains."""
-        with self._lock:
-            return self._remaining <= 0
 
 
 _RNG = random.Random()
@@ -308,18 +277,6 @@ def _debug_log_retryable_400_body(resp: httpx.Response, label: str) -> None:
         logger.exception("could not log a retryable HTTP 400 body", extra={FILE_ONLY_ATTR: True})
 
 
-def _stop_instead_of_backoff(
-    label: str,
-    delay: int,
-    retry_budget: RetryBudget | None,
-    cancel_token: CancellationToken,
-) -> bool:
-    if retry_budget is not None and not retry_budget.claim(delay):
-        logger.warning("%s: retry budget exhausted, giving up", label)
-        return True
-    return cancel_token.sleep(delay)
-
-
 def upload_with_retry(
     upload_fn: Callable[[], httpx.Response],
     *,
@@ -327,7 +284,6 @@ def upload_with_retry(
     backoff_base: int = UPLOAD_RETRY_BACKOFF_BASE,
     label: str = "upload",
     cancel_token: CancellationToken = NULL_TOKEN,
-    retry_budget: RetryBudget | None = None,
 ) -> httpx.Response:
     """Execute an upload function with retry on transient HTTP errors.
 
@@ -341,9 +297,6 @@ def upload_with_retry(
             ``time.sleep``. The ladder is 2+4+8+16+32s, so without this a
             cancelled upload sits in a backoff for up to a minute per in-flight
             batch after the user has already asked it to stop.
-        retry_budget: Shared ceiling on total backoff for the whole operation.
-            When it runs out, the last response is returned instead of sleeping
-            again. Bounds the damage if a permanent 400 goes unrecognised.
 
     Returns:
         The httpx.Response from a successful attempt.
@@ -378,7 +331,7 @@ def upload_with_retry(
                     max_retries + 1,
                     delay,
                 )
-                if _stop_instead_of_backoff(label, delay, retry_budget, cancel_token):
+                if cancel_token.sleep(delay):
                     break
         except httpx.ConnectTimeout:
             logger.warning("%s: connect timed out; not retrying", label)
@@ -397,7 +350,7 @@ def upload_with_retry(
                     max_retries + 1,
                     delay,
                 )
-                if _stop_instead_of_backoff(label, delay, retry_budget, cancel_token):
+                if cancel_token.sleep(delay):
                     break
 
     if last_resp is not None:

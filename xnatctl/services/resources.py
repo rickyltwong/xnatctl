@@ -370,7 +370,7 @@ class ResourceService(BaseService):
         suffix = file_path.suffix.lower()
         if suffix == ".zip":
             content_type = "application/zip"
-        elif suffix in (".tar", ".tar.gz", ".tgz"):
+        elif suffix in (".tar", ".tgz") or file_path.name.lower().endswith(".tar.gz"):
             content_type = "application/x-tar"
         elif suffix in (".json",):
             content_type = "application/json"

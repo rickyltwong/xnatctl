@@ -424,7 +424,27 @@ def project_transfer(
     from xnatctl.core.state import TransferStateStore
     from xnatctl.services.transfer.orchestrator import TransferOrchestrator
 
-    workers = resolve_workers_from_context(ctx, workers)
+    if config_path:
+        config = TransferConfig.from_yaml(Path(config_path))
+    else:
+        config = TransferConfig(
+            source_project=source_project,
+            dest_project=dest_project,
+        )
+
+    config.source_project = source_project
+    config.dest_project = dest_project
+
+    # --workers wins over the config file's scan_workers, and a scan_workers
+    # the file sets wins over the profile's workers (or the default of 4).
+    if workers is not None or "scan_workers" not in config.model_fields_set:
+        scan_workers = resolve_workers_from_context(ctx, workers)
+        if scan_workers < 1:
+            source = "" if workers is not None else " (from the profile's workers)"
+            raise click.BadParameter(
+                f"must be at least 1, got {scan_workers}{source}", param_hint="'--workers'"
+            )
+        config.scan_workers = scan_workers
 
     source_client = ctx.get_client()
 
@@ -436,17 +456,6 @@ def project_transfer(
         dest_pass=dest_pass,
     )
     dest_client.authenticate()
-
-    if config_path:
-        config = TransferConfig.from_yaml(Path(config_path))
-    else:
-        config = TransferConfig(
-            source_project=source_project,
-            dest_project=dest_project,
-        )
-
-    config.source_project = source_project
-    config.dest_project = dest_project
 
     state_store = TransferStateStore(CONFIG_DIR / "transfer.db")
 

@@ -302,7 +302,6 @@ def run_upload(
             subject=SUBJECT,
             session="BENCHSESS",
             upload_workers=workers,
-            archive_workers=workers,
             archive_format=archive_format,
         )
         elapsed = time.perf_counter() - start

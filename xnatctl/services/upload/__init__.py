@@ -98,7 +98,7 @@ class UploadService(BaseService):
         username: str | None = None,
         password: str | None = None,
         upload_workers: int = DEFAULT_UPLOAD_WORKERS,
-        archive_workers: int = rest_batch.DEFAULT_ARCHIVE_WORKERS,
+        archive_workers: int | None = None,
         archive_format: str = rest_batch.DEFAULT_ARCHIVE_FORMAT,
         import_handler: str = rest_batch.DEFAULT_IMPORT_HANDLER,
         ignore_unparsable: bool = True,
@@ -110,7 +110,12 @@ class UploadService(BaseService):
         """Upload DICOM files using parallel batched archives via REST import.
 
         See :func:`xnatctl.services.upload.rest_batch.upload_dicom_parallel`.
+        ``archive_workers`` is deprecated and ignored: each upload worker
+        builds its own batch's archive, so ``upload_workers`` sets both.
+        Passing any value warns; it is removed in a later minor release.
         """
+        if archive_workers is not None:
+            rest_batch._warn_archive_workers_ignored()
         return rest_batch.upload_dicom_parallel(
             self.client,
             source_dir,
@@ -120,7 +125,6 @@ class UploadService(BaseService):
             username=username,
             password=password,
             upload_workers=upload_workers,
-            archive_workers=archive_workers,
             archive_format=archive_format,
             import_handler=import_handler,
             ignore_unparsable=ignore_unparsable,

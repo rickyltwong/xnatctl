@@ -12,6 +12,7 @@ import shutil
 import ssl
 import tempfile
 import time
+import warnings
 from collections.abc import Callable
 from concurrent.futures import Future, as_completed
 from dataclasses import dataclass
@@ -45,6 +46,19 @@ DEFAULT_ARCHIVE_FORMAT = "tar"
 DEFAULT_TIMEOUT = DEFAULT_HTTP_TIMEOUT_SECONDS
 DEFAULT_IMPORT_HANDLER = "DICOM-zip"
 DEFAULT_OVERWRITE = "delete"
+
+
+def _warn_archive_workers_ignored() -> None:
+    """Warn the caller of an ``upload_dicom_parallel`` that passed ``archive_workers``.
+
+    Attributed two frames up: past this helper and the function that called
+    it, to the code that passed the argument.
+    """
+    warnings.warn(
+        "archive_workers is deprecated and ignored; use upload_workers instead.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 @dataclass
@@ -170,7 +184,7 @@ def upload_dicom_parallel(
     username: str | None = None,
     password: str | None = None,
     upload_workers: int = DEFAULT_UPLOAD_WORKERS,
-    archive_workers: int = DEFAULT_ARCHIVE_WORKERS,
+    archive_workers: int | None = None,
     archive_format: str = DEFAULT_ARCHIVE_FORMAT,
     import_handler: str = DEFAULT_IMPORT_HANDLER,
     ignore_unparsable: bool = True,
@@ -196,7 +210,9 @@ def upload_dicom_parallel(
         username: XNAT username (override for per-thread auth).
         password: XNAT password (override for per-thread auth).
         upload_workers: Parallel upload workers (default: 4).
-        archive_workers: Parallel archive workers (default: 4).
+        archive_workers: Deprecated and ignored: each upload worker builds
+            its own batch's archive, so ``upload_workers`` sets both. Passing
+            any value warns; it is removed in a later minor release.
         archive_format: Archive format, "tar" or "zip" (default: tar).
         import_handler: XNAT import handler (default: DICOM-zip).
         ignore_unparsable: Skip unparsable DICOM files (default: True).
@@ -213,6 +229,9 @@ def upload_dicom_parallel(
             server is known to be older than
             :data:`~xnatctl.core.server_version.MIN_VERSION_DIRECT_ARCHIVE`.
     """
+    if archive_workers is not None:
+        _warn_archive_workers_ignored()
+
     total_start = time.time()
     errors: list[str] = []
 
