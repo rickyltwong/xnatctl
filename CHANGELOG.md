@@ -36,11 +36,26 @@ All notable changes to this project will be documented in this file.
   without changing any later subject and exits 1.
 - Renames from `session normalize-labels` and subject changes from a
   `subject rename` merge carry an event reason, `xnatctl rename <id>` or
-  `xnatctl merge <id>`, which XNAT shows in the session's history.
+  `xnatctl merge <id> from <source subject ID>`, which XNAT shows in the
+  session's history.
 - A `subject rename` merge that fails is now listed under `Failed`, and the
   command exits 1 after trying the other subjects. It used to be listed
   under `Skipped` with exit 0, so a cron job or script could not tell that
   a merge had failed.
+- When a `subject rename` merge stopped or failed after moving some
+  sessions, it kept the source subject, but the next run found it empty
+  (or moved the rest) and deleted it without checking that the earlier
+  moves, and the anonymization XNAT re-runs after each, had finished. A
+  merge now first finds the earlier moves off its source among the
+  target's sessions, by their event reason, and reads their XNAT history.
+  Until each move and its anonymization show complete, it changes nothing,
+  keeps the source, lists the merge as failed with the reason, and exits 1.
+  A move or anonymization that failed, or one XNAT does not anonymize at
+  all (not an image session, or `rerunProjectAnonOnRename` off), never
+  shows complete, so that source is kept until you delete it. Only moves
+  that carry the new event reason and whose session is still in the
+  target are found: before the first run of this release, check any
+  source subject an earlier merge left behind.
 - A pip install now requires pydicom 3.0.1 or later. Under pydicom 3.0.0,
   the first DICOM-reading command run from a fresh home directory
   downloaded pydicom's example files from GitHub into `~/.pydicom`.
