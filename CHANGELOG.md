@@ -37,6 +37,10 @@ All notable changes to this project will be documented in this file.
 - Renames from `session normalize-labels` and subject changes from a
   `subject rename` merge carry an event reason, `xnatctl rename <id>` or
   `xnatctl merge <id>`, which XNAT shows in the session's history.
+- A `subject rename` merge that fails is now listed under `Failed`, and the
+  command exits 1 after trying the other subjects. It used to be listed
+  under `Skipped` with exit 0, so a cron job or script could not tell that
+  a merge had failed.
 - A pip install now requires pydicom 3.0.1 or later. Under pydicom 3.0.0,
   the first DICOM-reading command run from a fresh home directory
   downloaded pydicom's example files from GitHub into `~/.pydicom`.

@@ -412,7 +412,9 @@ a ``match`` regex, and a ``to`` template where ``{project}`` and ``{1}``,
    a move is lost, xnatctl waits for that record. XNAT re-runs it only for
    image sessions, and only while the site setting
    ``rerunProjectAnonOnRename`` is on, so otherwise a lost reply is never
-   confirmed: the command waits up to 4 hours, then stops.
+   confirmed: the command waits up to 4 hours, then stops. A merge that
+   fails is listed under ``Failed``; the command goes on with the other
+   subjects, then exits 1.
 
 session
 -------
