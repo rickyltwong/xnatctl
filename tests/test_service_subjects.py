@@ -744,7 +744,8 @@ def _wire_rerun(
     confirm from a clean reply (no anonymization, as where XNAT re-runs
     none); TGT lists it once it is moved. ``exp03`` is the history of a
     second session already in TGT. ``target_listing`` replaces the body
-    listing TGT's sessions.
+    listing TGT's sessions, or is raised by that GET
+    when it is an exception.
     """
     source = {**SAMPLE_SUBJECT, "ID": "XNAT_S00001", "label": "SRC"}
     target = {**SAMPLE_SUBJECT, "ID": "XNAT_S99999", "label": "TGT"}
@@ -756,6 +757,8 @@ def _wire_rerun(
             rows = [{"ID": "EXP02"}] if left_on_source and len(src_listings) == 1 else []
             return make_response({"ResultSet": {"Result": rows}})
         if "TGT" in path and "experiments" in path:
+            if isinstance(target_listing, Exception):
+                raise target_listing
             if target_listing is not None:
                 return make_response(target_listing)
             rows = [{"ID": "EXP01"}] + ([{"ID": "EXP03"}] if exp03 is not None else [])
@@ -864,11 +867,19 @@ class TestARerunDeletesTheSourceOnlyOnceEarlierMovesAreConfirmed:
 
         mock_client.delete.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "history",
+        [_timed_out(), {"events": None}, []],
+        ids=["read-fails", "no-events-list", "not-an-object"],
+    )
     def test_an_unreadable_history_keeps_the_source(
-        self, service: SubjectService, mock_client: MagicMock
+        self, service: SubjectService, mock_client: MagicMock, history: object
     ) -> None:
         _wire_rerun(mock_client, [])
-        mock_client.get_json.side_effect = _timed_out()
+        if isinstance(history, Exception):
+            mock_client.get_json.side_effect = history
+        else:
+            mock_client.get_json.side_effect = lambda *args, **kwargs: history
 
         with pytest.raises(OperationError, match="EXP01: its history could not be read"):
             service.merge_subjects("PROJ01", "SRC", "TGT")
@@ -879,9 +890,10 @@ class TestARerunDeletesTheSourceOnlyOnceEarlierMovesAreConfirmed:
         ("listing", "why"),
         [
             ({"message": "unavailable"}, "could not be listed"),
+            (_timed_out(), "could not be listed"),
             ({"ResultSet": {"Result": [{"label": "EXP01"}]}}, "listed without an ID"),
         ],
-        ids=["not-a-listing", "row-without-id"],
+        ids=["not-a-listing", "listing-fails", "row-without-id"],
     )
     def test_a_target_listing_that_cannot_be_checked_keeps_the_source(
         self, service: SubjectService, mock_client: MagicMock, listing: object, why: str
