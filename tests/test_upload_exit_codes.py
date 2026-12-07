@@ -94,7 +94,7 @@ def test_parallel_failed_exits_nonzero(monkeypatch: pytest.MonkeyPatch, fmt, tmp
     _patch_service(monkeypatch, "upload_dicom_parallel", _upload_summary(success=False))
     with pytest.raises(SystemExit) as exc:
         _upload_directory_parallel(
-            _ctx(fmt), tmp_path, "PROJ", "SUBJ", "SESS", "u", "p", 4, 4, "tar", "none", True, False
+            _ctx(fmt), tmp_path, "PROJ", "SUBJ", "SESS", "u", "p", 4, "tar", "none", True, False
         )
     assert exc.value.code == 1
 
@@ -109,7 +109,6 @@ def test_parallel_success_exits_zero(monkeypatch: pytest.MonkeyPatch, tmp_path) 
         "SESS",
         "u",
         "p",
-        4,
         4,
         "tar",
         "none",

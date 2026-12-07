@@ -354,8 +354,8 @@ Gotchas
 #. **``-P`` is always ``--project``**: In every command, ``-P`` means ``--project``. API and pipeline
    use long-only ``--params`` and ``--param`` respectively.
 #. **Default timeout is 6 hours** (21600s) for large DICOM transfers.
-#. **upload-exam waits for archive**: By default waits 900 seconds for XNAT to finish archiving
-   before attaching resources. Control with ``--wait SECONDS`` (0 = skip).
+#. **upload-exam waits for archive**: By default waits 14400 seconds (4 hours) for XNAT to finish
+   archiving before attaching resources. Control with ``--wait SECONDS`` (0 = skip).
 #. **``default_project`` fallback**: If profile has ``default_project``, ``-P`` can be omitted and
    session/scan commands auto-resolve.
 #. **Profile operational defaults**: Set ``workers``, ``overwrite``, ``direct_archive``,
