@@ -242,11 +242,13 @@ def global_options(f: Callable[Concatenate[Context, ...], R]) -> Callable[..., R
 
     The shared flags (``--profile``, ``--output``, ``--quiet``,
     ``--verbose``, ``--no-color``, ``--no-headers``) are also declared on the
-    root ``cli`` group. When the
-    subcommand received Click's default value for one of these flags AND a
-    root-group value is set on the shared :class:`Context`, the root-group
-    value wins. Explicit subcommand-level values always beat inherited root
-    values.
+    root ``cli`` group, and on any command group decorated with this
+    (currently ``admin plugins`` and ``session vars``). A flag given nearer
+    the command wins: subcommand over group over root. A level that leaves
+    a flag at Click's default inherits it from the level above. The output
+    and logging flags travel in the ``root_*`` fields of the shared
+    :class:`Context`, which a group decorated with this one updates for its
+    subcommand; the selected profile travels in ``profile_name``.
     """
 
     @click.option(
@@ -362,6 +364,16 @@ def global_options(f: Callable[Concatenate[Context, ...], R]) -> Callable[..., R
         ctx.verbose = effective_verbose
         ctx.no_color = effective_no_color
         ctx.no_headers = effective_no_headers
+
+        # A group's own flags (`admin plugins -o json show ID`) carry down to
+        # its subcommand the way the root's do.
+        if isinstance(click_ctx.command, click.Group):
+            if _was_explicit("output_format"):
+                ctx.root_output_format = effective_format
+            ctx.root_quiet = effective_quiet
+            ctx.root_verbose = effective_verbose
+            ctx.root_no_color = effective_no_color
+            ctx.root_no_headers = effective_no_headers
 
         setup_logging(quiet=effective_quiet, verbose=effective_verbose)
         set_no_color(effective_no_color)

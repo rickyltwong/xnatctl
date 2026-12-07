@@ -31,6 +31,9 @@ and ``api``) accept these common options:
    * - ``--no-headers``
      - Omit the header line/row from ``table`` and ``tsv`` output. Ignored by
        ``json`` and ``--quiet``, which have no header.
+   * - ``--no-color``
+     - Plain-text output with no color or styling. ``NO_COLOR`` or
+       ``CLICOLOR=0`` in the environment does the same.
    * - ``--quiet`` / ``-q``
      - Suppress non-essential output; print only IDs.
    * - ``--verbose`` / ``-v``
@@ -38,12 +41,21 @@ and ``api``) accept these common options:
    * - ``--help``
      - Show the help message for any command or sub-command.
 
-These options are command-level options and should be passed after the
-sub-command path. For example:
+Pass these options after the sub-command path. For example:
 
 .. code-block:: console
 
    $ xnatctl project list --output json
+
+Except ``--help``, which shows help for the level it is given at, they
+are also accepted before it, on ``xnatctl`` itself, and on the two command
+groups that take them (``admin plugins`` and ``session vars``). When the
+same option is given at more than one level, the one nearest the command
+wins:
+
+.. code-block:: console
+
+   $ xnatctl -o json admin plugins -o tsv show containers   # prints TSV
 
 .. note::
 

@@ -4,8 +4,8 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
-from click.testing import CliRunner
-from conftest import config_seam, core_config_seam
+from click.testing import CliRunner, Result
+from conftest import AuthenticatedCLI, config_seam, core_config_seam
 
 from xnatctl.cli.main import cli
 from xnatctl.core.config import Config, Profile
@@ -1075,6 +1075,34 @@ class TestAdminPlugins:
 
         assert result.exit_code == 0
         assert "container-service" in result.output
+
+    def _plugins_show(self, cli_env: AuthenticatedCLI, *group_flags: str) -> Result:
+        cli_env.client.get_json.return_value = {"id": "container-service", "version": "3.1.0"}
+        return cli_env.invoke(["admin", "plugins", *group_flags, "show", "container-service"])
+
+    def test_plugins_group_output_flag_reaches_show(
+        self, authenticated_cli: AuthenticatedCLI
+    ) -> None:
+        result = self._plugins_show(authenticated_cli, "-o", "json")
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {"id": "container-service", "version": "3.1.0"}
+
+    def test_plugins_group_quiet_flag_reaches_show(
+        self, authenticated_cli: AuthenticatedCLI
+    ) -> None:
+        result = self._plugins_show(authenticated_cli, "-q")
+
+        assert result.exit_code == 0, result.output
+        assert result.stdout.strip() == "container-service"
+
+    def test_plugins_group_no_headers_flag_reaches_show(
+        self, authenticated_cli: AuthenticatedCLI
+    ) -> None:
+        result = self._plugins_show(authenticated_cli, "-o", "tsv", "--no-headers")
+
+        assert result.exit_code == 0, result.output
+        assert result.stdout == "container-service\t3.1.0\n"
 
     def test_plugins_show_checks_the_login_once(self, runner: CliRunner) -> None:
         client = _mock_client()
