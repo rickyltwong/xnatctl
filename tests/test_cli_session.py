@@ -935,11 +935,15 @@ class TestSessionShare:
         )
 
     def test_share_prompt_abort_no_mutation(self, authenticated_cli: AuthenticatedCLI) -> None:
+        authenticated_cli.client.get_json.return_value = _resolved_experiment_document()
+        authenticated_cli.client.put.return_value = MagicMock(status_code=200)
+
         result = authenticated_cli.invoke(
             ["session", "share", "-E", "XNAT_E00001", "--into", "OTHERPROJ"], input="n\n"
         )
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "Aborted!" in result.output
         authenticated_cli.client.put.assert_not_called()
 
     def test_share_dry_run_no_http_call(self, authenticated_cli: AuthenticatedCLI) -> None:
@@ -1181,9 +1185,15 @@ class TestSessionVars:
     def test_vars_missing_experiment_is_usage_error(
         self, authenticated_cli: AuthenticatedCLI
     ) -> None:
+        authenticated_cli.client.get_json.side_effect = [
+            _resolved_experiment_document(),
+            self._fields_document([("studytag", "phase1")]),
+        ]
+
         result = authenticated_cli.invoke(["session", "vars"])
 
-        assert result.exit_code != 0
+        assert result.exit_code == 2
+        assert "Missing option '--experiment' / '-E'." in result.output
         authenticated_cli.client.get_json.assert_not_called()
 
     def test_vars_rejects_invalid_project(self, authenticated_cli: AuthenticatedCLI) -> None:
@@ -1252,11 +1262,15 @@ class TestSessionVarsSet:
         )
 
     def test_set_prompt_abort_no_mutation(self, authenticated_cli: AuthenticatedCLI) -> None:
+        authenticated_cli.client.get_json.return_value = _resolved_experiment_document()
+        authenticated_cli.client.put.return_value = MagicMock(status_code=200)
+
         result = authenticated_cli.invoke(
             ["session", "vars", "set", "-E", "XNAT_E00001", "studytag=phase1"], input="n\n"
         )
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "Aborted!" in result.output
         authenticated_cli.client.put.assert_not_called()
 
     def test_set_dry_run_no_http_call(self, authenticated_cli: AuthenticatedCLI) -> None:
@@ -1304,12 +1318,19 @@ class TestSessionVarsSet:
         authenticated_cli.client.put.assert_not_called()
 
     def test_set_no_pairs_is_usage_error(self, authenticated_cli: AuthenticatedCLI) -> None:
+        authenticated_cli.client.get_json.return_value = _resolved_experiment_document()
+        authenticated_cli.client.put.return_value = MagicMock(status_code=200)
+
         result = authenticated_cli.invoke(["session", "vars", "set", "-E", "XNAT_E00001", "--yes"])
 
-        assert result.exit_code != 0
+        assert result.exit_code == 2
+        assert "provide at least one KEY=VALUE pair" in result.output
         authenticated_cli.client.put.assert_not_called()
 
     def test_set_duplicate_key_is_usage_error(self, authenticated_cli: AuthenticatedCLI) -> None:
+        authenticated_cli.client.get_json.return_value = _resolved_experiment_document()
+        authenticated_cli.client.put.return_value = MagicMock(status_code=200)
+
         result = authenticated_cli.invoke(
             [
                 "session",
@@ -1323,7 +1344,8 @@ class TestSessionVarsSet:
             ]
         )
 
-        assert result.exit_code != 0
+        assert result.exit_code == 2
+        assert "duplicate key 'studytag' in KEY=VALUE arguments" in result.output
         authenticated_cli.client.put.assert_not_called()
 
     def test_set_dry_run_rejects_invalid_field_name(

@@ -179,9 +179,13 @@ class TestWrapperEnable:
         authenticated_cli.client.put.assert_not_called()
 
     def test_enable_prompt_abort_no_mutation(self, authenticated_cli: AuthenticatedCLI) -> None:
+        authenticated_cli.client.get_json.return_value = [SAMPLE_COMMAND]
+        authenticated_cli.client.put.return_value = MagicMock(status_code=200)
+
         result = authenticated_cli.invoke(["wrapper", "enable", "12", "34"], input="n\n")
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "Aborted!" in result.output
         authenticated_cli.client.put.assert_not_called()
 
     def test_enable_dry_run_no_http_call(self, authenticated_cli: AuthenticatedCLI) -> None:
@@ -264,9 +268,13 @@ class TestWrapperDisable:
         authenticated_cli.client.put.assert_not_called()
 
     def test_disable_prompt_abort_no_mutation(self, authenticated_cli: AuthenticatedCLI) -> None:
+        authenticated_cli.client.get_json.return_value = [SAMPLE_COMMAND]
+        authenticated_cli.client.put.return_value = MagicMock(status_code=200)
+
         result = authenticated_cli.invoke(["wrapper", "disable", "12", "34"], input="n\n")
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "Aborted!" in result.output
         authenticated_cli.client.put.assert_not_called()
 
     def test_disable_dry_run_no_http_call(self, authenticated_cli: AuthenticatedCLI) -> None:
@@ -339,11 +347,15 @@ class TestWrapperConfigSet:
     def test_set_from_stdin_requires_yes_or_dry_run(
         self, authenticated_cli: AuthenticatedCLI
     ) -> None:
+        authenticated_cli.client.get_json.side_effect = [[SAMPLE_COMMAND], False]
+        authenticated_cli.client.post.return_value = MagicMock(status_code=201)
+
         result = authenticated_cli.invoke(
             ["wrapper", "config", "set", "12", "34", "-"], input=json.dumps(self.NEW_CONFIG)
         )
 
-        assert result.exit_code != 0
+        assert result.exit_code == 2
+        assert "FILE - requires --yes or --dry-run" in result.output
         authenticated_cli.client.post.assert_not_called()
 
     def test_set_prompt_abort_no_mutation(
@@ -351,12 +363,15 @@ class TestWrapperConfigSet:
     ) -> None:
         config_file = tmp_path / "config.json"
         config_file.write_text(json.dumps(self.NEW_CONFIG))
+        authenticated_cli.client.get_json.side_effect = [[SAMPLE_COMMAND], False]
+        authenticated_cli.client.post.return_value = MagicMock(status_code=201)
 
         result = authenticated_cli.invoke(
             ["wrapper", "config", "set", "12", "34", str(config_file)], input="n\n"
         )
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "Aborted!" in result.output
         authenticated_cli.client.post.assert_not_called()
 
     def test_set_dry_run_prints_diff_not_generic_message(

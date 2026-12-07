@@ -371,8 +371,9 @@ class TestSubjectMerge:
             c for c in mock_client.put.call_args_list if c.args[0] == "/data/experiments/EXP01"
         ]
         assert not global_calls, (
-            "Must not PUT to /data/experiments/{id} — that shape was silently "
-            "destructive on the live XNAT and caused the OXD01_CMH incident."
+            "Must not PUT to /data/experiments/{id} — on a live XNAT that shape "
+            "silently left the experiment on neither subject, so the source delete "
+            "that follows lost it."
         )
         for call in mock_client.put.call_args_list:
             params = call.kwargs.get("params", {})

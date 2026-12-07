@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -10,6 +11,7 @@ from conftest import make_response
 
 from xnatctl.core.state import EntityStatus, SyncStatus, TransferStateStore
 from xnatctl.models.transfer import TransferConfig
+from xnatctl.services.transfer.discovery import DiscoveredEntity
 from xnatctl.services.transfer.orchestrator import (
     TransferOrchestrator,
     TransferResult,
@@ -401,25 +403,37 @@ class TestPipelinedTransfer:
         orchestrator.executor.upload_resource = MagicMock()
         orchestrator.executor.transfer_resource = MagicMock()
 
-        call_count = 0
-
-        def session_resources_side_effect(experiment_id: str) -> list:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise RuntimeError("session resource discovery boom")
-            return []
-
-        orchestrator.executor.discover_session_resources = MagicMock(
-            side_effect=session_resources_side_effect
-        )
+        orchestrator.executor.discover_session_resources = MagicMock(return_value=[])
         orchestrator.executor.apply_xml_overlay = MagicMock()
+
+        # Fail EXP001 in its deferred phase (non-DICOM scan resources), where
+        # nothing inside finalize catches it, so only the drain loop's
+        # per-experiment handler stands between it and the whole run.
+        scan_transfer = orchestrator.scan_pipeline.scan_transfer
+        real_transfer_scans = scan_transfer.transfer_scans
+
+        def transfer_scans(
+            scans: list[dict[str, Any]],
+            exp: DiscoveredEntity,
+            *args: Any,
+            dicom_only: bool = True,
+            **kwargs: Any,
+        ) -> int:
+            if not dicom_only and exp.local_label == "EXP001":
+                raise RuntimeError("deferred phase boom")
+            return real_transfer_scans(scans, exp, *args, dicom_only=dicom_only, **kwargs)
+
+        scan_transfer.transfer_scans = transfer_scans
 
         result = orchestrator.run()
 
-        assert result.experiments_synced >= 1
-        assert orchestrator.executor.download_scan_dicom.call_count == 2
-        assert orchestrator.executor.upload_scan_dicom.call_count == 2
+        assert result.experiments_failed == 1
+        assert result.experiments_synced == 1
+        assert result.success is False
+        assert "Experiment EXP001: deferred phase boom" in result.errors
+        assert orchestrator.executor.apply_xml_overlay.call_count == 2, (
+            "EXP002 was not finalized after EXP001 failed"
+        )
 
     def test_temp_dir_cleanup_on_success(
         self,
