@@ -360,3 +360,91 @@ class TestTransfer:
 
         assert result.exit_code != 0
         mock_orch_cls.assert_not_called()
+
+
+class TestTransferWorkers:
+    """``--workers`` reaches the scan pipeline as ``TransferConfig.scan_workers``."""
+
+    @staticmethod
+    def _invoke(authenticated_cli: AuthenticatedCLI, tmp_path, extra: list[str]):
+        dest_client = MagicMock()
+        dest_client.base_url = "https://dest.example.org"
+        mock_orchestrator = MagicMock()
+        mock_orchestrator.run.return_value = TransferResult(success=True)
+
+        with patch("xnatctl.cli.project.create_dest_client", return_value=dest_client):
+            with patch("xnatctl.core.config.CONFIG_DIR", tmp_path):
+                with patch("xnatctl.core.state.TransferStateStore", return_value=MagicMock()):
+                    with patch(
+                        "xnatctl.services.transfer.orchestrator.TransferOrchestrator",
+                        return_value=mock_orchestrator,
+                    ) as mock_orch_cls:
+                        result = authenticated_cli.invoke(
+                            [
+                                "project",
+                                "transfer",
+                                "-P",
+                                "SRC",
+                                "--dest-project",
+                                "DST",
+                                "--dest-profile",
+                                "staging",
+                                "--yes",
+                                *extra,
+                            ]
+                        )
+        return result, mock_orch_cls, dest_client
+
+    @staticmethod
+    def _yaml(tmp_path, scan_workers: int) -> str:
+        path = tmp_path / "transfer.yaml"
+        path.write_text(f"source_project: SRC\ndest_project: DST\nscan_workers: {scan_workers}\n")
+        return str(path)
+
+    def test_workers_flag_sets_scan_workers(
+        self, authenticated_cli: AuthenticatedCLI, tmp_path
+    ) -> None:
+        result, mock_orch_cls, _ = self._invoke(authenticated_cli, tmp_path, ["-w", "7"])
+
+        assert result.exit_code == 0, result.output
+        assert mock_orch_cls.call_args.kwargs["config"].scan_workers == 7
+
+    def test_workers_flag_overrides_the_config_file(
+        self, authenticated_cli: AuthenticatedCLI, tmp_path
+    ) -> None:
+        config = self._yaml(tmp_path, 2)
+        result, mock_orch_cls, _ = self._invoke(
+            authenticated_cli, tmp_path, ["--config", config, "--workers", "9"]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert mock_orch_cls.call_args.kwargs["config"].scan_workers == 9
+
+    def test_config_file_value_stands_without_the_flag(
+        self, authenticated_cli: AuthenticatedCLI, tmp_path
+    ) -> None:
+        authenticated_cli.ctx.config.profiles["default"].workers = 6
+        config = self._yaml(tmp_path, 2)
+        result, mock_orch_cls, _ = self._invoke(authenticated_cli, tmp_path, ["--config", config])
+
+        assert result.exit_code == 0, result.output
+        assert mock_orch_cls.call_args.kwargs["config"].scan_workers == 2
+
+    def test_profile_workers_apply_without_flag_or_config_value(
+        self, authenticated_cli: AuthenticatedCLI, tmp_path
+    ) -> None:
+        authenticated_cli.ctx.config.profiles["default"].workers = 6
+        result, mock_orch_cls, _ = self._invoke(authenticated_cli, tmp_path, [])
+
+        assert result.exit_code == 0, result.output
+        assert mock_orch_cls.call_args.kwargs["config"].scan_workers == 6
+
+    def test_workers_below_one_is_a_usage_error_before_any_transfer(
+        self, authenticated_cli: AuthenticatedCLI, tmp_path
+    ) -> None:
+        result, mock_orch_cls, dest_client = self._invoke(authenticated_cli, tmp_path, ["-w", "0"])
+
+        assert result.exit_code == 2
+        assert "--workers" in result.output
+        mock_orch_cls.assert_not_called()
+        dest_client.authenticate.assert_not_called()

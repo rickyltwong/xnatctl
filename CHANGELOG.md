@@ -4,8 +4,28 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+**Breaking**
+
+- In the Python API, the `archive_workers` argument of
+  `UploadService.upload_dicom_parallel` is deprecated. It never did anything:
+  each upload worker builds its own batch's archive, so `upload_workers`
+  sets both. Passing it now raises a `DeprecationWarning`; it is removed in a
+  later minor release. Drop the argument; uploads are unchanged.
+
 **Fixes**
 
+- `project transfer --workers`/`-w` now sets how many scans of an experiment
+  transfer in parallel. The flag was accepted and ignored, as was the
+  profile's `workers`: every transfer used the config file's `scan_workers`,
+  or 4. The flag now overrides `scan_workers`; without it, a `scan_workers`
+  set in the `--config` file applies, then the profile's `workers`, then 4.
+  A value below 1 is a usage error (exit 2).
+- `resource upload` of a `.tar.gz` file now sends it as `application/x-tar`,
+  as it already did for `.tar` and `.tgz`, instead of
+  `application/octet-stream`.
+- The docs gave the `session upload-exam --wait` default as 900 seconds (15
+  minutes). It has been 14400 (4 hours) since 0.2.10, as `--help` shows; the
+  docs now say so.
 - In the Python API, `str()` of an exam upload's outcome
   (`ExamUploadResult.outcome`, returned by `ExamUploadService`) now gives its
   value, such as `complete`, instead of `ExamOutcome.COMPLETE`. Comparisons,

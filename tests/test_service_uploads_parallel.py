@@ -5,6 +5,7 @@ import io
 import tarfile
 import tempfile
 import threading
+import warnings
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -391,3 +392,42 @@ def test_unscannable_source_dir_reports_failure_without_uploading(
     assert summary.total == 0
     assert summary.errors and "Failed to scan directory" in summary.errors[0]
     assert seen == [], "no HTTP request may be made for an unscannable source"
+
+
+def test_archive_workers_warns_and_changes_nothing(
+    service: UploadService, dicom_tree: Path
+) -> None:
+    with mock_uploads_http(ok) as seen, pytest.warns(DeprecationWarning) as record:
+        summary = service.upload_dicom_parallel(
+            dicom_tree, "PROJ", "SUB001", "SESS01", upload_workers=2, archive_workers=8
+        )
+
+    assert summary.success is True
+    assert len(imports(seen)) == 2, "archive_workers must not change the batching"
+    assert len(record) == 1
+    assert "archive_workers is deprecated and ignored" in str(record[0].message)
+    assert record[0].filename == __file__, "the warning must point at the caller"
+
+
+def test_module_level_archive_workers_warns_at_the_caller(
+    service: UploadService, dicom_tree: Path
+) -> None:
+    from xnatctl.services.upload.rest_batch import upload_dicom_parallel
+
+    with mock_uploads_http(ok), pytest.warns(DeprecationWarning) as record:
+        upload_dicom_parallel(
+            service.client, dicom_tree, "PROJ", "SUB001", "SESS01", archive_workers=4
+        )
+
+    assert len(record) == 1
+    assert record[0].filename == __file__
+
+
+def test_omitting_archive_workers_does_not_warn(service: UploadService, dicom_tree: Path) -> None:
+    with mock_uploads_http(ok), warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        summary = service.upload_dicom_parallel(
+            dicom_tree, "PROJ", "SUB001", "SESS01", upload_workers=1
+        )
+
+    assert summary.success is True
