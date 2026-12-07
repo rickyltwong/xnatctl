@@ -163,7 +163,8 @@ required; the rest have sensible defaults.
      - *(none)*
      - Default number of parallel workers for upload, download, and batch
        operations. When set, commands use this value unless ``--workers`` is
-       passed explicitly on the command line.
+       passed explicitly on the command line. ``project transfer`` also lets a
+       ``scan_workers`` in its ``--config`` file take precedence over it.
    * - ``overwrite``
      - *(none)*
      - Default overwrite mode for uploads (``none``, ``append``, or ``delete``).

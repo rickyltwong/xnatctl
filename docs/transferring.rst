@@ -268,8 +268,10 @@ Configuration fields
      - ``true``
      - Run two-tier verification after each experiment transfer
    * - ``scan_workers``
-     - ``4``
-     - Number of parallel workers for per-scan transfers within an experiment
+     - profile's ``workers``, else ``4``
+     - Number of parallel workers for per-scan transfers within an experiment.
+       ``--workers`` overrides it. ``transfer-init`` writes ``scan_workers: 4``;
+       delete that line to use the profile's ``workers``
 
 Filtering
 ~~~~~~~~~
