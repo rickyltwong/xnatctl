@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Callable
 from time import monotonic, sleep
 from typing import TYPE_CHECKING
@@ -129,9 +130,13 @@ def _tagged_workflows(
     Raises:
         ValueError: If the response is not a history document.
     """
+    return _workflows_with_reason(_history_events(client, exp_id, timeout), tag)
+
+
+def _workflows_with_reason(events: list[object], tag: str) -> tuple[Workflows, Unreadable]:
     found: Workflows = {}
     unreadable: Unreadable = []
-    for event in _history_events(client, exp_id, timeout):
+    for event in events:
         if not isinstance(event, dict):
             unreadable.append((f"a history entry that is not an object: {event!r:.80}", False))
             continue
@@ -177,6 +182,7 @@ def change_and_confirm(
     appear: float,
     poll: float,
     follow_up: str | None = None,
+    detail: str | None = None,
 ) -> None:
     """Send one change to an experiment, then confirm it from the experiment's history.
 
@@ -202,6 +208,9 @@ def change_and_confirm(
     with that action. A failed read, one that no longer lists a workflow
     already seen, or one with a row for the change that cannot be read
     never confirms a success. A workflow seen failed ends the wait at once.
+
+    ``detail`` ends the ``event_reason``, after its unique part, so a later
+    run can find this change's records with :func:`unconfirmed_earlier_changes`.
 
     ``timeout`` bounds the wait, from sending the change to confirming it;
     a reply already in flight when it passes is still used, and the history
@@ -229,7 +238,7 @@ def change_and_confirm(
         raise OperationError(operation, f"{what} was not sent: {exc}") from exc
 
     deadline = monotonic() + timeout
-    tag = f"xnatctl {operation} {uuid4().hex}"
+    tag = f"xnatctl {operation} {uuid4().hex}" + (f" {detail}" if detail else "")
     request_error: XNATCtlError | None = None
     try:
         send(tag, max(1, math.ceil(timeout)))
@@ -341,6 +350,55 @@ def _wait_until_finished(
     )
 
 
+def unconfirmed_earlier_changes(
+    client: XNATClient,
+    exp_id: str,
+    *,
+    operation: str,
+    detail: str,
+    action: str,
+    follow_up: str,
+) -> list[str]:
+    """Say which earlier changes to an experiment its history does not show finished.
+
+    The changes are those :func:`change_and_confirm` sent for ``operation``
+    with ``detail``, one per ``event_reason``. Whether a change's reply was
+    lost is not recorded, so one is shown finished only as a lost reply is
+    confirmed: one read shows all its workflows complete, an ``action`` and
+    a ``follow_up`` workflow among them, and no row of it that cannot be
+    read. A history with an entry that is not an object shows none
+    finished, since the entry could be one of their rows.
+
+    Returns:
+        One line per change not shown finished; empty when every change is,
+        or there is none.
+
+    Raises:
+        XNATCtlError: If the history cannot be read.
+        ValueError: If the response is not a history document.
+    """
+    events = _history_events(client, exp_id, HISTORY_READ_TIMEOUT_SECONDS, max_retries=None)
+    if not all(isinstance(event, dict) for event in events):
+        return [f"{exp_id}: its history has an entry that is not an object"]
+    pattern = re.compile(rf"xnatctl {re.escape(operation)} [0-9a-f]{{32}} {re.escape(detail)}")
+    tags = sorted(
+        {
+            reason
+            for event in events
+            if isinstance(event, dict)
+            and isinstance(reason := event.get("event_reason"), str)
+            and pattern.fullmatch(reason)
+        }
+    )
+    problems = []
+    for tag in tags:
+        rows, unreadable = _workflows_with_reason(events, tag)
+        if unreadable or not _confirms(rows, action, follow_up):
+            found = "; ".join([_describe(rows, action, follow_up), *(w for w, _f in unreadable)])
+            problems.append(f"{exp_id}, event reason {tag!r}: {found}")
+    return problems
+
+
 def _confirms(rows: Workflows, action: str, follow_up: str | None) -> bool:
     """Whether one read shows the change done: all complete, with the actions it needs."""
     actions = {a for a, _s in rows.values()}
@@ -366,13 +424,10 @@ def _unconfirmed(
     read_error: XNATCtlError | ValueError | None,
 ) -> str:
     if workflows:
-        states = {f"{a} {wid}": s for wid, (a, s) in sorted(workflows.items())}
-        actions = {a for a, _s in workflows.values()}
-        message = f"{what} is not confirmed finished after {timeout:.0f}s: {states}"
-        if action not in actions:
-            message += f"; no {action!r} workflow"
-        if follow_up is not None and follow_up not in actions:
-            message += f"; no {follow_up!r} workflow, which XNAT records only when it ends"
+        message = (
+            f"{what} is not confirmed finished after {timeout:.0f}s: "
+            f"{_describe(workflows, action, follow_up)}"
+        )
     else:
         message = f"{what} could not be confirmed: no workflow for it appeared in its history"
     if request_error is not None:
@@ -380,3 +435,15 @@ def _unconfirmed(
     if read_error is not None:
         message += f"; the last history read failed ({read_error})"
     return message + "; XNAT may still be running it"
+
+
+def _describe(workflows: Workflows, action: str, follow_up: str | None) -> str:
+    """The workflows' states, and which of the actions a confirmation needs are missing."""
+    states = {f"{a} {wid}": s for wid, (a, s) in sorted(workflows.items())}
+    actions = {a for a, _s in workflows.values()}
+    message = str(states)
+    if action not in actions:
+        message += f"; no {action!r} workflow"
+    if follow_up is not None and follow_up not in actions:
+        message += f"; no {follow_up!r} workflow, which XNAT records only when it ends"
+    return message

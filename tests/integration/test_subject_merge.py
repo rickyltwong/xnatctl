@@ -226,3 +226,65 @@ class TestSubjectMerge:
 
         assert "LOSTOFFSRC" in _subject_labels(xnat_client, integration_project)
         assert _merge_workflows(xnat_client, exp_id) == [("Modified subject", "Complete")]
+
+    def test_a_rerun_keeps_the_empty_source_while_the_earlier_move_is_unconfirmed(
+        self,
+        xnat_client: Any,
+        integration_project: str,
+        rerun_anonymization: Any,
+        lost_reply: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # The first run moves the session, cannot confirm it and keeps the
+        # source, now empty. The rerun has nothing to move, and XNAT does
+        # not show the earlier move finished, so it keeps the source too.
+        from xnatctl.core.exceptions import OperationError
+        from xnatctl.services import subjects
+        from xnatctl.services.experiment_history import UnconfirmedChangeError
+
+        monkeypatch.setattr(subjects, "SUBJECT_CHANGE_TIMEOUT_SECONDS", 20.0)
+        rerun_anonymization(False)
+        exp_id = _empty_session(xnat_client, integration_project, "RERUN")
+        with pytest.raises(UnconfirmedChangeError):
+            _merge(xnat_client, integration_project, "RERUN")
+
+        with pytest.raises(OperationError, match="kept the source subject 'RERUNSRC'"):
+            _merge(xnat_client, integration_project, "RERUN")
+
+        assert "RERUNSRC" in _subject_labels(xnat_client, integration_project)
+        assert _session_id(xnat_client, integration_project, "RERUNEXP") == exp_id
+
+    def test_a_rerun_deletes_the_empty_source_once_the_earlier_move_is_confirmed(
+        self,
+        xnat_client: Any,
+        integration_project: str,
+        rerun_anonymization: Any,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # The first run confirms the move and its anonymization, then fails
+        # to delete the source.
+        from xnatctl.core.exceptions import ServerError
+        from xnatctl.services.subjects import SubjectService
+
+        rerun_anonymization(True)
+        exp_id = _dicom_session(xnat_client, integration_project, "REDEL", tmp_path)
+        delete = SubjectService.delete
+
+        def delete_fails(self: Any, subject_id: str, **kwargs: Any) -> bool:
+            raise ServerError(502, "DELETE", f"/data/subjects/{subject_id}")
+
+        monkeypatch.setattr(SubjectService, "delete", delete_fails)
+        with pytest.raises(ServerError):
+            _merge(xnat_client, integration_project, "REDEL")
+        monkeypatch.setattr(SubjectService, "delete", delete)
+
+        result = _merge(xnat_client, integration_project, "REDEL")
+
+        assert result["experiments_moved"] == 0
+        assert result["source_deleted"] is True
+        assert "REDELSRC" not in _subject_labels(xnat_client, integration_project)
+        assert _merge_workflows(xnat_client, exp_id) == [
+            ("Anonymization post subject change", "Complete"),
+            ("Modified subject", "Complete"),
+        ]
