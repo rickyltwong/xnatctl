@@ -404,6 +404,15 @@ a ``match`` regex, and a ``to`` template where ``{project}`` and ``{1}``,
 
    The ``rename`` command supports merging: if the target label already exists,
    xnatctl moves experiments from the source into the target rather than failing.
+   Each move is confirmed from the session's XNAT history, including any
+   anonymization XNAT re-runs after it, waiting about 4 hours at most. If a
+   move cannot be confirmed finished, the command stops without changing
+   later subjects and exits 1. XNAT records that anonymization only when it
+   ends, and decides during the move whether to run it, so if the reply to
+   a move is lost, xnatctl waits for that record. XNAT re-runs it only for
+   image sessions, and only while the site setting
+   ``rerunProjectAnonOnRename`` is on, so otherwise a lost reply is never
+   confirmed: the command waits up to 4 hours, then stops.
 
 session
 -------
@@ -550,6 +559,14 @@ Normalize a project's experiment labels, previewing first:
    and two experiments that would compute the same target label are both
    refused rather than either one being renamed. For subject renames, use
    ``subject rename``.
+
+   Renames run one at a time. Each is confirmed from the session's XNAT
+   history, waiting about 4 hours at most. If a rename cannot be confirmed
+   finished, the command stops, lists the renames it did not start, and
+   exits 1. Run it again once XNAT finishes. When XNAT re-runs the
+   project's anonymization during a rename, it completes the rename even
+   if that anonymization fails, and xnatctl cannot see the failure; check
+   the session's history in XNAT if that matters.
 
 For detailed transfer workflows, see :doc:`downloading` and :doc:`uploading`.
 

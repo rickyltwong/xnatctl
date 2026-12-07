@@ -31,27 +31,22 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from datetime import date, datetime, time
-from time import monotonic, sleep
 from typing import Any
 
-from xnatctl.core.exceptions import (
-    InvalidIdentifierError,
-    OperationError,
-    ServerError,
-    SessionExpiredError,
-    XNATConnectionError,
-)
+from xnatctl.core.exceptions import InvalidIdentifierError, SessionExpiredError
 from xnatctl.core.logging import FILE_ONLY_ATTR
 from xnatctl.core.validation import quote_path_segment, validate_xnat_label
 
 from .base import BaseService
+from .experiment_history import UnconfirmedChangeError, change_and_confirm
 from .hierarchy import HierarchyService
 
 logger = logging.getLogger(__name__)
 
-RENAME_PUT_TIMEOUT_SECONDS = 60
 RENAME_WORKFLOW_APPEAR_SECONDS = 120.0
 RENAME_TIMEOUT_SECONDS = 4 * 60 * 60.0
+# The action XNAT gives the workflow of a label change.
+RENAME_ACTION = "Renamed"
 RENAME_POLL_INTERVAL_SECONDS = 30.0
 
 
@@ -446,21 +441,31 @@ class SessionLabelService(BaseService):
         would otherwise reject every remaining rename in a way
         indistinguishable from a real per-experiment error.
 
+        A rename that cannot be confirmed finished within ``rename_timeout``
+        also stops the run: XNAT may yet finish it, and a later rename in
+        the plan may reuse the label it is vacating. The renames after it
+        are returned as not started.
+
         Args:
             plan: The dict returned by :meth:`plan_label_normalization`.
                 Only its ``"renames"`` key is used.
-            rename_timeout: Seconds to wait for one rename's workflow to
-                reach a terminal status before reporting it as failed.
+            rename_timeout: Seconds one rename gets, from its request to
+                its workflow's terminal status.
             poll_interval: Seconds between workflow status polls.
 
         Returns:
-            Dict with ``"renamed"`` (count successfully applied) and
-            ``"failed"`` (list of ``{"id", "old_label", "new_label",
-            "error"}`` rows for renames that raised).
+            Dict with ``"renamed"`` (count successfully applied), and three
+            lists of ``{"id", "old_label", "new_label"}`` rows:
+            ``"failed"`` (renames that raised, each with an ``"error"``),
+            ``"unconfirmed"`` (at most one, the rename that stopped the
+            run, with an ``"error"``) and ``"not_started"``.
         """
+        renames = plan["renames"]
         renamed = 0
         failed: list[dict[str, Any]] = []
-        for item in plan["renames"]:
+        unconfirmed: list[dict[str, Any]] = []
+        not_started: list[dict[str, Any]] = []
+        for index, item in enumerate(renames):
             try:
                 self._rename_experiment(
                     item["id"],
@@ -471,17 +476,19 @@ class SessionLabelService(BaseService):
                 renamed += 1
             except SessionExpiredError:
                 raise
+            except UnconfirmedChangeError as exc:
+                unconfirmed.append(_result_row(item, str(exc)))
+                not_started = [_result_row(rest) for rest in renames[index + 1 :]]
+                break
             except Exception as exc:
                 logger.exception("Experiment rename failed", extra={FILE_ONLY_ATTR: True})
-                failed.append(
-                    {
-                        "id": item["id"],
-                        "old_label": item["old_label"],
-                        "new_label": item["new_label"],
-                        "error": str(exc),
-                    }
-                )
-        return {"renamed": renamed, "failed": failed}
+                failed.append(_result_row(item, str(exc)))
+        return {
+            "renamed": renamed,
+            "failed": failed,
+            "unconfirmed": unconfirmed,
+            "not_started": not_started,
+        }
 
     def _rename_experiment(
         self,
@@ -492,73 +499,26 @@ class SessionLabelService(BaseService):
         poll_interval: float,
     ) -> None:
         path = f"/data/experiments/{quote_path_segment(exp_id)}"
-        before = max(self._rename_events(exp_id), default=0)
-        put_error: Exception | None = None
-        try:
-            self.client.put(
+        change_and_confirm(
+            self.client,
+            exp_id,
+            lambda reason, read_timeout: self.client.put(
                 path,
-                params={"label": new_label},
-                timeout=RENAME_PUT_TIMEOUT_SECONDS,
+                params={"label": new_label, "event_reason": reason},
+                timeout=read_timeout,
                 max_retries=0,
-            )
-        except (XNATConnectionError, ServerError) as exc:
-            put_error = exc
-            logger.info(
-                "Rename PUT for %s did not return cleanly (%s); confirming via history",
-                exp_id,
-                exc,
-            )
+            ),
+            operation="rename",
+            what=f"rename of {exp_id} -> {new_label}",
+            action=RENAME_ACTION,
+            timeout=rename_timeout,
+            appear=RENAME_WORKFLOW_APPEAR_SECONDS,
+            poll=poll_interval,
+        )
 
-        event_id = self._wait_for_rename_event(exp_id, before, poll_interval)
-        if event_id is None:
-            if put_error is not None:
-                raise put_error
-            raise OperationError(
-                "rename",
-                f"no rename event appeared for {exp_id} within "
-                f"{RENAME_WORKFLOW_APPEAR_SECONDS:.0f}s",
-            )
 
-        logger.info("Rename %s -> %s: waiting on rename event %d", exp_id, new_label, event_id)
-        status = self._wait_for_rename_event_status(exp_id, event_id, rename_timeout, poll_interval)
-        if status != "complete":
-            raise OperationError(
-                "rename",
-                f"rename of {exp_id} -> {new_label} (event {event_id}) ended {status!r}",
-            )
-
-    def _rename_events(self, exp_id: str) -> dict[int, str]:
-        body = self.client.get_json(f"/data/experiments/{quote_path_segment(exp_id)}/history")
-        events = body.get("events") if isinstance(body, dict) else None
-        found: dict[int, str] = {}
-        for event in events or []:
-            if not isinstance(event, dict) or event.get("event_action") != "Renamed":
-                continue
-            try:
-                found[int(event["event_id"])] = str(event.get("event_status") or "").lower()
-            except (KeyError, TypeError, ValueError):
-                continue
-        return found
-
-    def _wait_for_rename_event(self, exp_id: str, before: int, poll_interval: float) -> int | None:
-        deadline = monotonic() + RENAME_WORKFLOW_APPEAR_SECONDS
-        while True:
-            latest = max(self._rename_events(exp_id), default=0)
-            if latest > before:
-                return latest
-            if monotonic() >= deadline:
-                return None
-            sleep(min(poll_interval, 5.0))
-
-    def _wait_for_rename_event_status(
-        self, exp_id: str, event_id: int, rename_timeout: float, poll_interval: float
-    ) -> str:
-        deadline = monotonic() + rename_timeout
-        while True:
-            status = self._rename_events(exp_id).get(event_id, "")
-            if status == "complete" or status.startswith("failed"):
-                return status
-            if monotonic() >= deadline:
-                return f"{status or 'unknown'} after {rename_timeout:.0f}s"
-            logger.debug("Rename event %d on %s: %s", event_id, exp_id, status)
-            sleep(poll_interval)
+def _result_row(item: dict[str, Any], error: str | None = None) -> dict[str, Any]:
+    row = {"id": item["id"], "old_label": item["old_label"], "new_label": item["new_label"]}
+    if error is not None:
+        row["error"] = error
+    return row
