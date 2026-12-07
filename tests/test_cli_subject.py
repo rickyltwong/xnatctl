@@ -10,7 +10,7 @@ from conftest import AuthenticatedCLI, config_seam, core_config_seam, make_respo
 
 from xnatctl.cli.main import cli
 from xnatctl.core.config import Config, Profile
-from xnatctl.core.exceptions import ResourceNotFoundError, ServerError
+from xnatctl.core.exceptions import OperationError, ResourceNotFoundError, ServerError
 from xnatctl.services.experiment_history import UnconfirmedChangeError
 
 
@@ -924,6 +924,71 @@ class TestSubjectRename:
         assert "Stopped at SUB001, so no later subject was changed" in result.output
         assert "Renamed: 0, Merged: 0" not in result.output
 
+    def test_a_failed_merge_is_reported_as_failed_and_exits_nonzero(
+        self, runner: CliRunner, tmp_path
+    ) -> None:
+        client = _mock_client()
+        mapping_file = tmp_path / "mapping.json"
+        mapping_file.write_text(json.dumps({"SUB001": "SUB002", "SUB003": "SUB004"}))
+        client.get_json.return_value = {
+            "ResultSet": {
+                "Result": [{"ID": f"XNAT_S00{i}", "label": f"SUB00{i}"} for i in range(1, 5)]
+            }
+        }
+        failed = OperationError(
+            "merge", "subject change of E1 did not complete: {'Anonymization 101': 'failed'}"
+        )
+
+        with core_config_seam(_mock_config()):
+            with config_seam(_mock_config()):
+                with patch("xnatctl.cli.common.XNATClient", return_value=client):
+                    with patch(
+                        "xnatctl.cli.subject.SubjectService.merge_subjects",
+                        side_effect=[failed, {"experiments_moved": 1, "source_deleted": True}],
+                    ) as mock_merge:
+                        result = runner.invoke(
+                            cli,
+                            ["subject", "rename", "-P", "TESTPROJ", "--mapping", str(mapping_file)],
+                        )
+
+        assert result.exit_code == 1
+        assert mock_merge.call_count == 2
+        assert "Failed (1):" in result.output
+        assert "SUB001: merge into SUB002 failed:" in result.output
+        assert "did not complete" in result.output
+        assert "Merged (1):" in result.output
+        assert "Skipped" not in result.output
+        assert "Renamed: 0, Merged: 1" not in result.output
+
+    def test_a_failed_merge_is_still_reported_when_a_later_rename_errors(
+        self, runner: CliRunner, tmp_path
+    ) -> None:
+        client = _mock_client()
+        mapping_file = tmp_path / "mapping.json"
+        mapping_file.write_text(json.dumps({"SUB001": "SUB002", "SUB003": "SUB009"}))
+        client.get_json.return_value = {
+            "ResultSet": {
+                "Result": [{"ID": f"XNAT_S00{i}", "label": f"SUB00{i}"} for i in range(1, 4)]
+            }
+        }
+        client.put.side_effect = ResourceNotFoundError("subject", "SUB003")
+
+        with core_config_seam(_mock_config()):
+            with config_seam(_mock_config()):
+                with patch("xnatctl.cli.common.XNATClient", return_value=client):
+                    with patch(
+                        "xnatctl.cli.subject.SubjectService.merge_subjects",
+                        side_effect=OperationError("merge", "subject change of E1 failed"),
+                    ):
+                        result = runner.invoke(
+                            cli,
+                            ["subject", "rename", "-P", "TESTPROJ", "--mapping", str(mapping_file)],
+                        )
+
+        assert result.exit_code != 0
+        assert "Failed (1):" in result.output
+        assert "SUB001: merge into SUB002 failed: subject change of E1 failed" in result.output
+
     def test_rename_mapping_skips_missing_and_same_label(self, runner: CliRunner, tmp_path) -> None:
         client = _mock_client()
         mapping_file = tmp_path / "mapping.json"
@@ -1229,7 +1294,7 @@ class TestSubjectRename:
         assert result.exit_code == 0
         assert "Renamed: 2" in result.output
 
-    def test_rename_patterns_file_merge_failure_is_skipped(
+    def test_rename_patterns_file_merge_failure_fails_the_run(
         self, runner: CliRunner, tmp_path
     ) -> None:
         client = _mock_client()
@@ -1271,8 +1336,10 @@ class TestSubjectRename:
                             ],
                         )
 
-        assert result.exit_code == 0
-        assert "merge failed: boom" in result.output
+        assert result.exit_code == 1
+        assert "Failed (1):" in result.output
+        assert "SUB001_visit1: merge into SUB001 failed: boom" in result.output
+        assert "Skipped" not in result.output
 
 
 def _resolved_subject_document(
