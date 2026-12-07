@@ -500,12 +500,17 @@ class XNATClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        timeout: int | None = None,
+        max_retries: int | None = None,
     ) -> Any:
-        """GET request returning JSON."""
+        """GET request returning JSON.
+
+        ``timeout`` and ``max_retries`` are passed to :meth:`get`.
+        """
         if params is None:
             params = {}
         params["format"] = "json"
-        resp = self.get(path, params=params)
+        resp = self.get(path, params=params, timeout=timeout, max_retries=max_retries)
         return resp.json()
 
     @property

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from unittest.mock import MagicMock
+from typing import Any
+from unittest.mock import ANY, MagicMock
 
 import pytest
 
@@ -11,7 +12,6 @@ from xnatctl.core.exceptions import (
     SessionExpiredError,
     XNATCtlError,
 )
-from xnatctl.services import session_labels
 from xnatctl.services.session_labels import SessionLabelService, build_experiment_label
 
 
@@ -19,26 +19,38 @@ def wire_rename_confirmation(
     fake_client: MagicMock,
     *,
     status: str = "Complete",
+    statuses: dict[str, str] | None = None,
     put: Callable[..., None] | None = None,
-) -> dict[str, int]:
-    landed: dict[str, int] = {}
+) -> Callable[..., None]:
+    """Fake XNAT: a rename PUT that lands starts one workflow carrying its reason.
 
-    def default_put(path: str, **_: object) -> None:
-        landed[path.rsplit("/", 1)[1]] = 100 + len(landed)
+    Returns the landing function, for a custom ``put`` that lands and then fails.
+    """
+    landed: dict[str, tuple[int, str]] = {}
+
+    def land(path: str, **kwargs: Any) -> None:
+        reason = kwargs["params"]["event_reason"]
+        landed[path.rsplit("/", 1)[1]] = (100 + len(landed), reason)
 
     def get_json(path: str, **_: object) -> object:
         exp_id = path.split("/")[3]
-        event = landed.get(exp_id)
-        events = (
-            [{"event_action": "Renamed", "event_id": event, "event_status": status}]
-            if event
-            else []
-        )
-        return {"events": events}
+        if exp_id not in landed:
+            return {"events": []}
+        event_id, reason = landed[exp_id]
+        return {
+            "events": [
+                {
+                    "event_action": "Renamed",
+                    "event_id": event_id,
+                    "event_reason": reason,
+                    "event_status": (statuses or {}).get(exp_id, status),
+                }
+            ]
+        }
 
-    fake_client.put.side_effect = put or default_put
+    fake_client.put.side_effect = put or land
     fake_client.get_json.side_effect = get_json
-    return landed
+    return land
 
 
 def _plan(*ids: str) -> dict:
@@ -356,88 +368,132 @@ class TestApplyLabelNormalization:
         service = SessionLabelService(fake_client)
         wire_rename_confirmation(fake_client)
 
-        result = service.apply_label_normalization(_plan("E1", "E2"), poll_interval=0)
+        result = service.apply_label_normalization(_plan("E1", "E2"))
 
-        assert result == {"renamed": 2, "failed": []}
+        assert result == {"renamed": 2, "failed": [], "unconfirmed": [], "not_started": []}
         assert fake_client.put.call_count == 2
         fake_client.put.assert_any_call(
-            "/data/experiments/E1", params={"label": "NEWE1"}, timeout=60, max_retries=0
+            "/data/experiments/E1",
+            params={"label": "NEWE1", "event_reason": ANY},
+            timeout=14400,
+            max_retries=0,
         )
         fake_client.put.assert_any_call(
-            "/data/experiments/E2", params={"label": "NEWE2"}, timeout=60, max_retries=0
+            "/data/experiments/E2",
+            params={"label": "NEWE2", "event_reason": ANY},
+            timeout=14400,
+            max_retries=0,
         )
-        fake_client.get_json.assert_any_call("/data/experiments/E1/history")
-        fake_client.get_json.assert_any_call("/data/experiments/E2/history")
+        reasons = [c.kwargs["params"]["event_reason"] for c in fake_client.put.call_args_list]
+        assert all(r.startswith("xnatctl rename ") for r in reasons)
+        assert reasons[0] != reasons[1]
+        fake_client.get_json.assert_any_call(
+            "/data/experiments/E1/history", timeout=60, max_retries=0
+        )
+        fake_client.get_json.assert_any_call(
+            "/data/experiments/E2/history", timeout=60, max_retries=0
+        )
 
     def test_put_timeout_still_counts_when_rename_completes(self, fake_client) -> None:
         service = SessionLabelService(fake_client)
-        landed = wire_rename_confirmation(fake_client)
+        land = wire_rename_confirmation(fake_client)
 
-        def put_then_time_out(path: str, **_: object) -> None:
-            landed["E1"] = 100
+        def put_then_time_out(path: str, **kwargs: Any) -> None:
+            land(path, **kwargs)
             raise RetryExhaustedError("request", 1, NetworkError("https://x", "Timeout after 60s"))
 
         fake_client.put.side_effect = put_then_time_out
 
-        result = service.apply_label_normalization(_plan("E1"), poll_interval=0)
+        result = service.apply_label_normalization(_plan("E1"))
 
-        assert result == {"renamed": 1, "failed": []}
+        assert result == {"renamed": 1, "failed": [], "unconfirmed": [], "not_started": []}
         assert fake_client.put.call_count == 1
 
-    def test_put_error_with_no_rename_event_reports_the_put_error(
-        self, fake_client, monkeypatch
-    ) -> None:
-        monkeypatch.setattr(session_labels, "RENAME_WORKFLOW_APPEAR_SECONDS", 0.0)
+    def test_put_error_with_no_rename_event_stops_the_run_as_unconfirmed(self, fake_client) -> None:
         service = SessionLabelService(fake_client)
         wire_rename_confirmation(fake_client, put=None)
         fake_client.put.side_effect = NetworkError("https://x", "connection reset")
 
-        result = service.apply_label_normalization(_plan("E1"), poll_interval=0)
+        result = service.apply_label_normalization(_plan("E1", "E2"))
 
         assert result["renamed"] == 0
-        assert [f["id"] for f in result["failed"]] == ["E1"]
-        assert "connection reset" in result["failed"][0]["error"]
+        assert result["failed"] == []
+        assert [r["id"] for r in result["unconfirmed"]] == ["E1"]
+        assert "could not be confirmed" in result["unconfirmed"][0]["error"]
+        assert "connection reset" in result["unconfirmed"][0]["error"]
+        assert [r["id"] for r in result["not_started"]] == ["E2"]
+        assert fake_client.put.call_count == 1
 
-    def test_clean_put_with_no_rename_event_is_a_failure(self, fake_client, monkeypatch) -> None:
-        monkeypatch.setattr(session_labels, "RENAME_WORKFLOW_APPEAR_SECONDS", 0.0)
+    def test_clean_put_with_no_rename_event_stops_the_run_as_unconfirmed(self, fake_client) -> None:
         service = SessionLabelService(fake_client)
         wire_rename_confirmation(fake_client, put=lambda path, **_: None)
 
-        result = service.apply_label_normalization(_plan("E1"), poll_interval=0)
+        result = service.apply_label_normalization(_plan("E1", "E2"))
 
         assert result["renamed"] == 0
-        assert "no rename event appeared" in result["failed"][0]["error"]
+        assert result["failed"] == []
+        assert [r["id"] for r in result["unconfirmed"]] == ["E1"]
+        assert "no workflow for it appeared" in result["unconfirmed"][0]["error"]
+        assert [r["id"] for r in result["not_started"]] == ["E2"]
 
     def test_failed_rename_is_reported(self, fake_client) -> None:
         service = SessionLabelService(fake_client)
         wire_rename_confirmation(fake_client, status="Failed")
 
-        result = service.apply_label_normalization(_plan("E1"), poll_interval=0)
+        result = service.apply_label_normalization(_plan("E1"))
 
         assert result["renamed"] == 0
-        assert "ended 'failed'" in result["failed"][0]["error"]
+        assert "did not complete: {'Renamed 100': 'failed'}" in result["failed"][0]["error"]
 
-    def test_rename_still_running_at_timeout_is_reported(self, fake_client) -> None:
+    def test_rename_not_finished_at_timeout_is_unconfirmed(self, fake_client) -> None:
         service = SessionLabelService(fake_client)
         wire_rename_confirmation(fake_client, status="In Progress")
 
-        result = service.apply_label_normalization(_plan("E1"), rename_timeout=0, poll_interval=0)
+        result = service.apply_label_normalization(_plan("E1"), rename_timeout=600)
 
         assert result["renamed"] == 0
-        assert "in progress after 0s" in result["failed"][0]["error"]
+        assert result["failed"] == []
+        assert [r["id"] for r in result["unconfirmed"]] == ["E1"]
+        assert "not confirmed finished after 600s" in result["unconfirmed"][0]["error"]
+        assert result["not_started"] == []
+
+    def test_unconfirmed_rename_stops_the_run(self, fake_client) -> None:
+        service = SessionLabelService(fake_client)
+        wire_rename_confirmation(fake_client, statuses={"E2": "In Progress"})
+
+        result = service.apply_label_normalization(_plan("E1", "E2", "E3"), rename_timeout=600)
+
+        assert result["renamed"] == 1
+        assert [r["id"] for r in result["unconfirmed"]] == ["E2"]
+        assert result["not_started"] == [{"id": "E3", "old_label": "OLDE3", "new_label": "NEWE3"}]
+        assert [c.args[0] for c in fake_client.put.call_args_list] == [
+            "/data/experiments/E1",
+            "/data/experiments/E2",
+        ]
+
+    def test_failed_rename_does_not_stop_the_run(self, fake_client) -> None:
+        service = SessionLabelService(fake_client)
+        wire_rename_confirmation(fake_client, statuses={"E1": "Failed"})
+
+        result = service.apply_label_normalization(_plan("E1", "E2"))
+
+        assert result["renamed"] == 1
+        assert [r["id"] for r in result["failed"]] == ["E1"]
+        assert result["unconfirmed"] == []
+        assert result["not_started"] == []
 
     def test_per_item_failure_isolation(self, fake_client) -> None:
         service = SessionLabelService(fake_client)
-        landed = wire_rename_confirmation(fake_client)
+        land = wire_rename_confirmation(fake_client)
 
-        def put(path: str, **_: object) -> None:
+        def put(path: str, **kwargs: Any) -> None:
             if path.endswith("/E1"):
                 raise RuntimeError("boom")
-            landed["E2"] = 100
+            land(path, **kwargs)
 
         fake_client.put.side_effect = put
 
-        result = service.apply_label_normalization(_plan("E1", "E2"), poll_interval=0)
+        result = service.apply_label_normalization(_plan("E1", "E2"))
 
         assert result["renamed"] == 1
         assert len(result["failed"]) == 1
@@ -450,4 +506,4 @@ class TestApplyLabelNormalization:
         fake_client.put.side_effect = SessionExpiredError("https://example.org")
 
         with pytest.raises(SessionExpiredError):
-            service.apply_label_normalization(_plan("E1"), poll_interval=0)
+            service.apply_label_normalization(_plan("E1"))
