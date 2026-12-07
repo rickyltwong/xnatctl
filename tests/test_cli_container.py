@@ -508,6 +508,7 @@ class TestContainerLaunch:
         result = authenticated_cli.invoke(["container", "launch", "999"])
 
         assert result.exit_code == 5
+        assert "wrapper not found: 999" in result.output
         authenticated_cli.client.post.assert_not_called()
 
     def test_launch_nonexistent_project_rejected_before_post(

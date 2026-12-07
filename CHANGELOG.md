@@ -7,13 +7,14 @@ All notable changes to this project will be documented in this file.
 **Breaking**
 
 - In the Python API, the `archive_workers` argument of
-  `UploadService.upload_dicom_parallel` is deprecated. It never did anything:
-  each upload worker builds its own batch's archive, so `upload_workers`
-  sets both. Passing it now raises a `DeprecationWarning`; it is removed in a
-  later minor release. Drop the argument; uploads are unchanged.
+  `UploadService.upload_dicom_parallel` is deprecated. It has done nothing
+  since 0.0.2: each upload worker builds its own batch's archive, so
+  `upload_workers` sets both. Passing it now emits a `DeprecationWarning`; it
+  is removed in a later minor release. Drop the argument; uploads are
+  unchanged.
 - Removed from the Provisional library surface, none of them used by any
-  command: `validate_timeout` and `validate_workers` (from `xnatctl.core` and
-  `xnatctl.core.validation`), and `RetryBudget` with the `retry_budget`
+  command: `validate_timeout` and `validate_workers` (from `xnatctl.core`,
+  `xnatctl.core.validation` and `xnatctl.core.validation.network`), and `RetryBudget` with the `retry_budget`
   argument of `upload_with_retry` (from `xnatctl.core.retry`). xnatctl never
   built a `RetryBudget`, so uploads retry as before.
 
@@ -24,7 +25,9 @@ All notable changes to this project will be documented in this file.
   profile's `workers`: every transfer used the config file's `scan_workers`,
   or 4. The flag now overrides `scan_workers`; without it, a `scan_workers`
   set in the `--config` file applies, then the profile's `workers`, then 4.
-  A value below 1 is a usage error (exit 2).
+  A file from `project transfer-init` sets `scan_workers: 4`; delete that
+  line to use the profile's `workers`. A value below 1 is a usage error
+  (exit 2).
 - `resource upload` of a `.tar.gz` file now sends it as `application/x-tar`,
   as it already did for `.tar` and `.tgz`, instead of
   `application/octet-stream`.

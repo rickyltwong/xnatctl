@@ -126,7 +126,7 @@ def is_permanent_400(body: str) -> bool:
       turns uploads that currently succeed into failures.
 
     Slow is recoverable; spuriously refusing a good upload is not. Each upload's
-    retry ladder stops after ``max_retries`` attempts, which bounds the slow
+    retry ladder stops after ``max_retries`` retries, which bounds the slow
     case, so drift degrades rather than breaks.
     """
     if not body:
