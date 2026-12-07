@@ -1,27 +1,36 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 from conftest import AuthenticatedCLI
 
 
-def _wire(client: MagicMock, rows: Any) -> None:
-    landed: dict[str, int] = {}
+def _wire(client: MagicMock, rows: Any, statuses: dict[str, str] | None = None) -> None:
+    """Serve ``rows`` as the experiment listing; a rename PUT starts a workflow tagged with it."""
+    landed: dict[str, tuple[int, str]] = {}
 
-    def put(path: str, **_: object) -> None:
-        landed[path.rsplit("/", 1)[1]] = 100 + len(landed)
+    def put(path: str, **kwargs: Any) -> None:
+        landed[path.rsplit("/", 1)[1]] = (100 + len(landed), kwargs["params"]["event_reason"])
 
     def get_json(path: str, **_: object) -> Any:
-        if path.endswith("/history"):
-            event = landed.get(path.split("/")[3])
-            events = (
-                [{"event_action": "Renamed", "event_id": event, "event_status": "Complete"}]
-                if event
-                else []
-            )
-            return {"events": events}
-        return rows
+        if not path.endswith("/history"):
+            return rows
+        exp_id = path.split("/")[3]
+        if exp_id not in landed:
+            return {"events": []}
+        event_id, reason = landed[exp_id]
+        status = (statuses or {}).get(exp_id, "Complete")
+        return {
+            "events": [
+                {
+                    "event_action": "Renamed",
+                    "event_id": event_id,
+                    "event_reason": reason,
+                    "event_status": status,
+                }
+            ]
+        }
 
     client.put.side_effect = put
     client.get_json.side_effect = get_json
@@ -51,8 +60,8 @@ class TestSessionNormalizeLabels:
         assert result.exit_code == 0
         authenticated_cli.client.put.assert_called_once_with(
             "/data/experiments/E1",
-            params={"label": "SUB01_01_SE01_MR"},
-            timeout=60,
+            params={"label": "SUB01_01_SE01_MR", "event_reason": ANY},
+            timeout=14400,
             max_retries=0,
         )
         assert "OLD1 -> SUB01_01_SE01_MR" in result.output
@@ -72,8 +81,8 @@ class TestSessionNormalizeLabels:
         assert result.exit_code == 0
         authenticated_cli.client.put.assert_called_once_with(
             "/data/experiments/E1",
-            params={"label": "SUB01_01_SE01_MR"},
-            timeout=60,
+            params={"label": "SUB01_01_SE01_MR", "event_reason": ANY},
+            timeout=14400,
             max_retries=0,
         )
         assert "OLD2" not in result.output
@@ -118,6 +127,24 @@ class TestSessionNormalizeLabels:
 
         assert result.exit_code != 0
         assert "boom" in result.output
+
+    def test_unconfirmed_rename_stops_the_run_and_exits_nonzero(
+        self, authenticated_cli: AuthenticatedCLI
+    ) -> None:
+        _wire(
+            authenticated_cli.client,
+            [_row("E1", "OLD1"), _row("E2", "OLD2", date="2024-02-01")],
+            statuses={"E1": "In Progress"},
+        )
+
+        result = authenticated_cli.invoke(["session", "normalize-labels", "-P", "PROJ", "--yes"])
+
+        assert result.exit_code == 1
+        authenticated_cli.client.put.assert_called_once()
+        assert "Not confirmed finished on XNAT, so the run stopped:" in result.output
+        assert "OLD1 -> SUB01_01_SE01_MR: rename of E1" in result.output
+        assert "Not started (1); run again once XNAT finishes:" in result.output
+        assert result.output.rstrip().endswith("OLD2 -> SUB01_02_SE01_MR")
 
     def test_malformed_body_fails_instead_of_renamed_zero(
         self, authenticated_cli: AuthenticatedCLI
