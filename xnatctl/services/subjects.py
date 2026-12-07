@@ -11,13 +11,15 @@ import httpx
 
 from xnatctl.core.exceptions import (
     InputValidationError,
+    OperationError,
     ResourceNotFoundError,
+    XNATCtlError,
 )
 from xnatctl.core.logging import FILE_ONLY_ATTR
 from xnatctl.core.validation import quote_path_segment
 from xnatctl.models.subject import Subject
 
-from .experiment_history import change_and_confirm
+from .experiment_history import change_and_confirm, unconfirmed_earlier_changes
 from .hierarchy import HierarchyService
 from .subjects_sharing import _SubjectSharingMixin
 
@@ -459,7 +461,10 @@ class SubjectService(_SubjectSharingMixin):
         """Merge source subject into target subject.
 
         This moves all experiments/sessions from the source subject to the
-        target subject, then deletes the empty source subject.
+        target subject, then deletes the empty source subject. It first
+        checks that XNAT shows every move an earlier merge made off the
+        source finished (see :meth:`_check_earlier_moves`), and changes
+        nothing if not.
 
         Use this when renaming would result in a duplicate - the experiments
         are consolidated under the target subject.
@@ -483,9 +488,10 @@ class SubjectService(_SubjectSharingMixin):
                 about 4 hours. The source subject is kept, and XNAT may
                 still be working on the experiment.
             OperationError: If a subject change or its anonymization
-                failed. The source subject is kept.
+                failed, or XNAT does not show that an earlier merge's move
+                off the source finished. The source subject is kept.
         """
-        self.get(source_label, project=project)
+        source = self.get(source_label, project=project)
         target = self.get(target_label, project=project)
 
         experiments = self.get_sessions(source_label, project=project)
@@ -511,6 +517,13 @@ class SubjectService(_SubjectSharingMixin):
                 f"Could not resolve internal subject ID for target '{target_label}'. "
                 "Refusing to merge without a resolved target subject ID."
             )
+        source_id = source.id
+        if not source_id:
+            raise InputValidationError(
+                f"Could not resolve internal subject ID for source '{source_label}'. "
+                "Refusing to merge without a resolved source subject ID."
+            )
+        self._check_earlier_moves(project, source_label, source_id, target_label)
         for exp in experiments:
             exp_id = exp.get("ID")
             if not exp_id:
@@ -521,7 +534,7 @@ class SubjectService(_SubjectSharingMixin):
                 f"/subjects/{quote_path_segment(target_id)}"
                 f"/experiments/{quote_path_segment(exp_id)}"
             )
-            self._move_experiment(exp_id, path)
+            self._move_experiment(exp_id, path, source_id)
 
             verify = self._get(
                 f"/data/experiments/{quote_path_segment(exp_id)}", params={"format": "json"}
@@ -558,7 +571,68 @@ class SubjectService(_SubjectSharingMixin):
 
         return result
 
-    def _move_experiment(self, exp_id: str, path: str) -> None:
+    def _check_earlier_moves(
+        self,
+        project: str,
+        source_label: str,
+        source_id: str,
+        target_label: str,
+    ) -> None:
+        """Refuse to merge unless XNAT shows the earlier moves off the source finished.
+
+        A merge that stops after moving sessions keeps the source, and a
+        later run, maybe from a new process, can find it empty. Each move's
+        event reason names the subject it moved the session off, so the
+        target's sessions show which an earlier run moved off this source.
+        Each of those moves must show finished in its session's history,
+        with the anonymization XNAT re-runs after it: whether its reply was
+        lost is not recorded, so where XNAT re-runs none, nothing shows the
+        move finished. This runs before the merge moves anything, so a check
+        that fails leaves the source as it was; a session this run moved
+        would face the same check in the next run.
+
+        Raises:
+            OperationError: Naming each earlier move XNAT does not show
+                finished, and each listing or history that could not be
+                read.
+        """
+        path = (
+            f"/data/projects/{quote_path_segment(project)}"
+            f"/subjects/{quote_path_segment(target_label)}/experiments"
+        )
+        problems: builtins.list[str] = []
+        try:
+            sessions = HierarchyService.extract_rows_strict(
+                self._get(path, params={"format": "json"}), f"listing '{target_label}' sessions"
+            )
+        except (XNATCtlError, ValueError) as exc:
+            sessions = []
+            problems.append(f"the sessions of '{target_label}' could not be listed ({exc})")
+        for exp in sessions:
+            exp_id = exp.get("ID")
+            if not exp_id:
+                problems.append(f"a session of '{target_label}' is listed without an ID")
+                continue
+            try:
+                problems += unconfirmed_earlier_changes(
+                    self.client,
+                    exp_id,
+                    operation="merge",
+                    detail=f"from {source_id}",
+                    action=SUBJECT_CHANGE_ACTION,
+                    follow_up=ANONYMIZATION_AFTER_SUBJECT_CHANGE,
+                )
+            except (XNATCtlError, ValueError) as exc:
+                problems.append(f"{exp_id}: its history could not be read ({exc})")
+        if problems:
+            raise OperationError(
+                "merge",
+                f"kept the source subject '{source_label}': XNAT does not show that an "
+                f"earlier move of its sessions into '{target_label}' finished: "
+                + "; ".join(problems),
+            )
+
+    def _move_experiment(self, exp_id: str, path: str, source_id: str) -> None:
         """Send one experiment's subject change, and confirm it from history.
 
         XNAT can hold the request open while it re-runs the project's
@@ -571,7 +645,8 @@ class SubjectService(_SubjectSharingMixin):
         during the request, so after a reply that was lost it must show
         complete too: where XNAT does not run it (an experiment that is not
         an image session, or the site setting that turns it on is off), a
-        lost reply is never confirmed.
+        lost reply is never confirmed. The change's event reason names the
+        source subject, for :meth:`_check_earlier_moves` in a later run.
 
         Raises:
             UnconfirmedChangeError: If the change, or the anonymization it
@@ -600,6 +675,7 @@ class SubjectService(_SubjectSharingMixin):
             appear=SUBJECT_CHANGE_APPEAR_SECONDS,
             poll=SUBJECT_CHANGE_POLL_SECONDS,
             follow_up=ANONYMIZATION_AFTER_SUBJECT_CHANGE,
+            detail=f"from {source_id}",
         )
 
     def list_rows(

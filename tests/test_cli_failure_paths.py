@@ -180,8 +180,8 @@ class TestSubjectRenameFailurePaths:
                 ],
             )
 
-        assert result.exit_code == 0
-        assert "SUB001_v1: merge failed: reassignment not verified" in result.stdout
+        assert result.exit_code == 1
+        assert "SUB001_v1: merge into SUB001 failed: reassignment not verified" in result.stderr
         assert "Traceback" not in result.output
         records = [json.loads(line) for line in log_file.read_text().splitlines()]
         merge_records = [r for r in records if r.get("msg", "").startswith("Merging subject")]
