@@ -165,6 +165,7 @@ class _RenameRun:
     renamed: dict[str, str] = field(default_factory=dict)
     merged: dict[str, str] = field(default_factory=dict)
     skipped: list[tuple[str, str]] = field(default_factory=list)
+    failed: list[tuple[str, str]] = field(default_factory=list)
     stopped: tuple[str, str] | None = None
 
     def apply(self, label: str, target: str, description: str | None = None) -> None:
@@ -210,7 +211,7 @@ class _RenameRun:
             logger.exception(
                 "Merging subject %s into %s failed", label, target, extra={FILE_ONLY_ATTR: True}
             )
-            self.skipped.append((label, f"merge failed: {e}"))
+            self.failed.append((label, f"merge into {target} failed: {e}"))
 
     def _rename(self, label: str, target: str, description: str | None) -> None:
         resp = self.service.rename_raw(self.project, label, target)
@@ -317,15 +318,24 @@ def _print_rename_report(run: _RenameRun) -> None:
         for label, reason in run.skipped:
             click.echo(f"  {label}: {reason}")
 
+    _print_failed(run)
+
     if run.stopped is not None:
         label, reason = run.stopped
         click.echo(f"\nStopped at {label}, so no later subject was changed: {reason}", err=True)
         return
 
-    if not run.dry_run:
+    if not run.dry_run and not run.failed:
         print_success(
             f"Renamed: {len(run.renamed)}, Merged: {len(run.merged)}, Skipped: {len(run.skipped)}"
         )
+
+
+def _print_failed(run: _RenameRun) -> None:
+    if run.failed:
+        click.echo(f"\nFailed ({len(run.failed)}):", err=True)
+        for label, reason in run.failed:
+            click.echo(f"  {label}: {reason}", err=True)
 
 
 @click.group()
@@ -631,7 +641,12 @@ def subject_rename(
             _rename_by_pattern(run, subjects, pattern, to_template)
     except UnconfirmedChangeError:
         pass
+    except Exception:
+        # The error ends the command; the merges that failed before it
+        # would otherwise go unreported.
+        _print_failed(run)
+        raise
 
     _print_rename_report(run)
-    if run.stopped is not None:
+    if run.stopped is not None or run.failed:
         raise SystemExit(1)
