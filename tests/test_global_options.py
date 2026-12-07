@@ -37,6 +37,11 @@ def _probe_group(ctx: Context) -> None:
 def _probe_group_sub(ctx: Context) -> None:
     """Hidden subcommand of the probe group."""
     _PROBE_CAPTURE["profile_name"] = ctx.profile_name
+    _PROBE_CAPTURE["output_format"] = ctx.output_format
+    _PROBE_CAPTURE["quiet"] = ctx.quiet
+    _PROBE_CAPTURE["verbose"] = ctx.verbose
+    _PROBE_CAPTURE["no_color"] = ctx.no_color
+    _PROBE_CAPTURE["no_headers"] = ctx.no_headers
 
 
 @pytest.fixture
@@ -155,6 +160,47 @@ class TestInheritance:
 
         assert result.exit_code == 0, result.stderr
         assert _PROBE_CAPTURE["profile_name"] == expected
+
+    @pytest.mark.parametrize(
+        ("args", "field", "expected"),
+        [
+            (["__probe_group__", "-o", "json", "sub"], "output_format", OutputFormat.JSON),
+            (["__probe_group__", "-q", "sub"], "quiet", True),
+            (["__probe_group__", "-v", "sub"], "verbose", True),
+            (
+                ["__probe_group__", "-o", "json", "sub", "-o", "table"],
+                "output_format",
+                OutputFormat.TABLE,
+            ),
+            (["-o", "json", "__probe_group__", "sub"], "output_format", OutputFormat.JSON),
+            (
+                ["-o", "json", "__probe_group__", "-o", "table", "sub"],
+                "output_format",
+                OutputFormat.TABLE,
+            ),
+            (["__probe_group__", "--no-color", "sub"], "no_color", True),
+            (["__probe_group__", "--no-headers", "sub"], "no_headers", True),
+        ],
+        ids=[
+            "group-output-reaches-subcommand",
+            "group-quiet-reaches-subcommand",
+            "group-verbose-reaches-subcommand",
+            "subcommand-output-beats-group",
+            "root-output-passes-through-group",
+            "group-output-beats-root",
+            "group-no-color-reaches-subcommand",
+            "group-no-headers-reaches-subcommand",
+        ],
+    )
+    def test_group_output_flags_reach_the_subcommand(
+        self, runner: CliRunner, args: list[str], field: str, expected: object
+    ) -> None:
+        with core_config_seam(_mock_config()):
+            with config_seam(_mock_config()):
+                result = runner.invoke(cli, args)
+
+        assert result.exit_code == 0, result.stderr
+        assert _PROBE_CAPTURE[field] == expected
 
 
 def _run_cli_in_subprocess(tmp_path, *args: str, env: dict[str, str] | None = None):
