@@ -1,20 +1,16 @@
-"""Server URL, port, timeout, and worker-count validation.
+"""Server URL and port validation.
 
-Covers everything needed to validate the network-facing side of a profile
-or CLI option: the XNAT server URL (:func:`validate_server_url`,
-:func:`validate_url_or_none`), a TCP port (:func:`validate_port`), and the
-two config-ish numeric knobs that gate a connection or a batch of parallel
-requests -- request timeout and worker count
-(:func:`validate_timeout`, :func:`validate_workers`).
+Covers the network-facing side of a profile or CLI option: the XNAT server
+URL (:func:`validate_server_url`, :func:`validate_url_or_none`) and a TCP
+port (:func:`validate_port`).
 """
 
 from __future__ import annotations
 
 from urllib.parse import urlparse
 
-from xnatctl.core.exceptions import ConfigurationError, InvalidPortError, InvalidURLError
+from xnatctl.core.exceptions import InvalidPortError, InvalidURLError
 from xnatctl.core.redact import redact_url_userinfo
-from xnatctl.core.timeouts import DEFAULT_HTTP_TIMEOUT_SECONDS
 
 MIN_PORT = 1
 MAX_PORT = 65535
@@ -104,107 +100,3 @@ def validate_port(port: int | str | None, allow_none: bool = False) -> int | Non
         raise InvalidPortError(port)
 
     return port_int
-
-
-def validate_timeout(
-    value: int | float | str | None,
-    field_name: str = "timeout",
-    *,
-    min_value: int = 1,
-    max_value: int = 86400 * 30,
-    default: int = DEFAULT_HTTP_TIMEOUT_SECONDS,
-) -> int:
-    """Validate timeout value in seconds.
-
-    Args:
-        value: Timeout value to validate.
-        field_name: Field name for error messages.
-        min_value: Minimum allowed value.
-        max_value: Maximum allowed value.
-        default: Default value if None.
-
-    Returns:
-        Validated timeout in seconds.
-
-    Raises:
-        ConfigurationError: If timeout is invalid.
-    """
-    if value is None:
-        return default
-
-    try:
-        timeout = int(value)
-    except (ValueError, TypeError) as e:
-        raise ConfigurationError(
-            f"{field_name} must be a valid integer",
-            field_name,
-            value,
-        ) from e
-
-    if timeout < min_value:
-        raise ConfigurationError(
-            f"{field_name} must be at least {min_value} seconds",
-            field_name,
-            timeout,
-        )
-
-    if timeout > max_value:
-        raise ConfigurationError(
-            f"{field_name} cannot exceed {max_value} seconds",
-            field_name,
-            timeout,
-        )
-
-    return timeout
-
-
-def validate_workers(
-    value: int | str | None,
-    field_name: str = "workers",
-    *,
-    min_value: int = 1,
-    max_value: int = 100,
-    default: int = 4,
-) -> int:
-    """Validate worker count for parallel operations.
-
-    Args:
-        value: Worker count to validate.
-        field_name: Field name for error messages.
-        min_value: Minimum allowed value.
-        max_value: Maximum allowed value.
-        default: Default value if None.
-
-    Returns:
-        Validated worker count.
-
-    Raises:
-        ConfigurationError: If value is invalid.
-    """
-    if value is None:
-        return default
-
-    try:
-        workers = int(value)
-    except (ValueError, TypeError) as e:
-        raise ConfigurationError(
-            f"{field_name} must be a valid integer",
-            field_name,
-            value,
-        ) from e
-
-    if workers < min_value:
-        raise ConfigurationError(
-            f"{field_name} must be at least {min_value}",
-            field_name,
-            workers,
-        )
-
-    if workers > max_value:
-        raise ConfigurationError(
-            f"{field_name} cannot exceed {max_value}",
-            field_name,
-            workers,
-        )
-
-    return workers

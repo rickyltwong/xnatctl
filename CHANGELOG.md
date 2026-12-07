@@ -11,6 +11,11 @@ All notable changes to this project will be documented in this file.
   each upload worker builds its own batch's archive, so `upload_workers`
   sets both. Passing it now raises a `DeprecationWarning`; it is removed in a
   later minor release. Drop the argument; uploads are unchanged.
+- Removed from the Provisional library surface, none of them used by any
+  command: `validate_timeout` and `validate_workers` (from `xnatctl.core` and
+  `xnatctl.core.validation`), and `RetryBudget` with the `retry_budget`
+  argument of `upload_with_retry` (from `xnatctl.core.retry`). xnatctl never
+  built a `RetryBudget`, so uploads retry as before.
 
 **Fixes**
 
