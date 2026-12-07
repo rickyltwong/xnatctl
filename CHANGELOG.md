@@ -14,9 +14,10 @@ All notable changes to this project will be documented in this file.
   unchanged.
 - Removed from the Provisional library surface, none of them used by any
   command: `validate_timeout` and `validate_workers` (from `xnatctl.core`,
-  `xnatctl.core.validation` and `xnatctl.core.validation.network`), and `RetryBudget` with the `retry_budget`
-  argument of `upload_with_retry` (from `xnatctl.core.retry`). xnatctl never
-  built a `RetryBudget`, so uploads retry as before.
+  `xnatctl.core.validation` and `xnatctl.core.validation.network`), and
+  `RetryBudget` with the `retry_budget` argument of `upload_with_retry`
+  (from `xnatctl.core.retry`). xnatctl never built a `RetryBudget`, so
+  uploads retry as before.
 
 **Fixes**
 

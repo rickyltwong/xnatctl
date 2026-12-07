@@ -448,3 +448,14 @@ class TestTransferWorkers:
         assert "--workers" in result.output
         mock_orch_cls.assert_not_called()
         dest_client.authenticate.assert_not_called()
+
+    def test_profile_workers_below_one_is_a_usage_error_before_any_transfer(
+        self, authenticated_cli: AuthenticatedCLI, tmp_path
+    ) -> None:
+        authenticated_cli.ctx.config.profiles["default"].workers = 0
+        result, mock_orch_cls, dest_client = self._invoke(authenticated_cli, tmp_path, [])
+
+        assert result.exit_code == 2
+        assert "(from the profile's workers)" in result.output
+        mock_orch_cls.assert_not_called()
+        dest_client.authenticate.assert_not_called()
