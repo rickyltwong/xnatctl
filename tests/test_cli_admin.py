@@ -9,6 +9,7 @@ from conftest import AuthenticatedCLI, config_seam, core_config_seam
 
 from xnatctl.cli.main import cli
 from xnatctl.core.config import Config, Profile
+from xnatctl.core.exceptions import ResourceNotFoundError
 
 
 @pytest.fixture
@@ -325,14 +326,16 @@ class TestAdminAudit:
 
     def test_audit_api_unavailable(self, runner: CliRunner) -> None:
         client = _mock_client()
-        client.get_json.side_effect = Exception("404 Not Found")
+        client.get_json.side_effect = ResourceNotFoundError("resource", "/xapi/audit")
 
         with core_config_seam(_mock_config()):
             with config_seam(_mock_config()):
                 with patch("xnatctl.cli.common.XNATClient", return_value=client):
                     result = runner.invoke(cli, ["admin", "audit"])
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        assert "Audit log not available" in result.output
+        assert "Audit logging may not be enabled on this XNAT server" in result.output
 
     def test_audit_bad_filter_is_not_swallowed_as_unavailable(self, runner: CliRunner) -> None:
         client = _mock_client()

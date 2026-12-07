@@ -547,7 +547,7 @@ attaching resources.
      - Description
    * - ``--wait SECONDS``
      - Seconds to wait for the session to appear in the archive (default:
-       ``900``). Set to ``0`` to skip waiting.
+       ``14400``, 4 hours). Set to ``0`` to skip waiting.
 
 Upload via DICOM C-STORE:
 
