@@ -161,18 +161,11 @@ class TestArchivePoller:
             poller.stop()
 
     def test_poller_distinguishes_zero_vs_error(self, mock_executor: MagicMock) -> None:
-        mock_executor.list_prearchive_entries.return_value = []
-
-        call_count = 0
-
-        def side_effect(*_args: object, **_kwargs: object) -> int:
-            nonlocal call_count
-            call_count += 1
-            if call_count <= 2:
-                raise ConnectionError("transient")
-            return 0
-
-        mock_executor.count_dest_scans.side_effect = side_effect
+        # Three failed scan counts are as many as the three zero counts that send
+        # an experiment back to the prearchive check (test_poller_zero_scan_recheck).
+        # A failing prearchive listing keeps that check from clearing it again.
+        mock_executor.list_prearchive_entries.side_effect = ConnectionError("down")
+        mock_executor.count_dest_scans.side_effect = ConnectionError("transient")
         item = _make_deferred()
         item.prearchive_cleared = True
         poller = ArchivePoller(mock_executor, poll_interval=FAST_POLL)
@@ -180,12 +173,14 @@ class TestArchivePoller:
         poller.start()
         try:
             deadline = time.monotonic() + WAIT_TIMEOUT
-            while item.zero_scan_cycles < 1 and time.monotonic() < deadline:
+            while mock_executor.count_dest_scans.call_count < 3 and time.monotonic() < deadline:
                 time.sleep(FAST_POLL)
-            assert item.zero_scan_cycles >= 1
-            assert item.zero_scan_cycles <= 2
         finally:
             poller.stop()
+
+        assert mock_executor.count_dest_scans.call_count >= 3
+        assert item.zero_scan_cycles == 0, "a failed scan count was taken for zero scans"
+        assert item.prearchive_cleared, "failed scan counts sent the experiment back"
 
     def test_poller_stop_exits_cleanly(self, mock_executor: MagicMock) -> None:
         long_interval = 30.0

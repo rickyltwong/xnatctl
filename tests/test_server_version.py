@@ -269,8 +269,9 @@ class TestDirectArchiveGating:
 
         assert len(calls) == 1
 
-    def test_upload_archive_or_raise_skips_gate_for_prearchive(self, tmp_path: Path) -> None:
-        from xnatctl.core.exceptions import UploadError
+    def test_upload_archive_or_raise_skips_gate_for_prearchive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from xnatctl.services.upload.rest_archive import upload_archive_or_raise
 
         archive = tmp_path / "batch.zip"
@@ -278,23 +279,31 @@ class TestDirectArchiveGating:
 
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/xapi/siteConfig/buildInfo/version":
-                raise AssertionError("prearchive path must not probe the version")
-            return httpx.Response(502, text="server hiccup")
+                return httpx.Response(200, text="1.7.6")
+            return httpx.Response(200, text="/prearchive/projects/PROJ/20260101_000000/SESS")
 
-        client, _ = make_client(handler)
+        client, calls = make_client(handler)
+        client.session_token = "TOKEN"
 
-        with pytest.raises(UploadError):
-            upload_archive_or_raise(
-                client,
-                archive,
-                "PROJ",
-                "SUBJ",
-                "SESS",
-                "none",
-                False,
-                True,
-                False,
-            )
+        def recording(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return handler(request)
+
+        # This patches httpx.Client everywhere, so the client's own version
+        # probe goes through the same recording transport.
+        real_client = httpx.Client
+        monkeypatch.setattr(
+            "xnatctl.services.upload.rest_archive.httpx.Client",
+            lambda **kwargs: real_client(**{**kwargs, "transport": httpx.MockTransport(recording)}),
+        )
+
+        upload_archive_or_raise(client, archive, "PROJ", "SUBJ", "SESS", "none", False, True, False)
+
+        paths = [request.url.path for request in calls]
+        assert "/data/services/import" in paths
+        assert "/xapi/siteConfig/buildInfo/version" not in paths, (
+            "a prearchive upload must not be gated on the direct-archive version floor"
+        )
 
     def test_upload_dicom_gradual_files_gates_direct_archive(self, tmp_path: Path) -> None:
         from xnatctl.services.upload.gradual import upload_dicom_gradual_files
