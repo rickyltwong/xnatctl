@@ -270,7 +270,7 @@ Configuration fields
    * - ``scan_workers``
      - profile's ``workers``, else ``4``
      - Number of parallel workers for per-scan transfers within an experiment.
-       ``--workers`` overrides it. ``transfer-init`` writes ``scan_workers: 4``;
+       ``--workers`` overrides it. ``project transfer-init`` writes ``scan_workers: 4``;
        delete that line to use the profile's ``workers``
 
 Filtering
