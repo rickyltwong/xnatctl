@@ -48,8 +48,6 @@ if TYPE_CHECKING:
         validate_server_url,
         validate_session_id,
         validate_subject_id,
-        validate_timeout,
-        validate_workers,
     )
 
 _LAZY_EXPORTS = {
@@ -79,8 +77,6 @@ _LAZY_EXPORTS = {
     "validate_server_url": "xnatctl.core.validation",
     "validate_session_id": "xnatctl.core.validation",
     "validate_subject_id": "xnatctl.core.validation",
-    "validate_timeout": "xnatctl.core.validation",
-    "validate_workers": "xnatctl.core.validation",
 }
 
 
@@ -123,8 +119,6 @@ __all__ = [
     "validate_path_exists",
     "validate_path_writable",
     "validate_archive_path",
-    "validate_timeout",
-    "validate_workers",
     "validate_regex_pattern",
     "Config",
     "Profile",
