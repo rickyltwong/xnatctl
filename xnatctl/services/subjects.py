@@ -17,12 +17,22 @@ from xnatctl.core.logging import FILE_ONLY_ATTR
 from xnatctl.core.validation import quote_path_segment
 from xnatctl.models.subject import Subject
 
+from .experiment_history import change_and_confirm
 from .hierarchy import HierarchyService
 from .subjects_sharing import _SubjectSharingMixin
 
 logger = logging.getLogger(__name__)
 
 _FIELD_NAME_RE = re.compile(r"[A-Za-z0-9_.\-]+")
+
+SUBJECT_CHANGE_APPEAR_SECONDS = 120.0
+SUBJECT_CHANGE_TIMEOUT_SECONDS = 4 * 60 * 60.0
+SUBJECT_CHANGE_POLL_SECONDS = 30.0
+SUBJECT_CHANGE_ACTION = "Modified subject"
+# The workflow XNAT runs after an image session's subject change when the
+# site setting rerunProjectAnonOnRename is on. XNAT records it only when it
+# ends.
+ANONYMIZATION_AFTER_SUBJECT_CHANGE = "Anonymization post subject change"
 
 
 def _validate_field_name(name: str) -> str:
@@ -468,6 +478,12 @@ class SubjectService(_SubjectSharingMixin):
 
         Raises:
             ResourceNotFoundError: If source or target not found
+            UnconfirmedChangeError: If a subject change, or the
+                anonymization it started, is not confirmed finished within
+                about 4 hours. The source subject is kept, and XNAT may
+                still be working on the experiment.
+            OperationError: If a subject change or its anonymization
+                failed. The source subject is kept.
         """
         self.get(source_label, project=project)
         target = self.get(target_label, project=project)
@@ -505,14 +521,7 @@ class SubjectService(_SubjectSharingMixin):
                 f"/subjects/{quote_path_segment(target_id)}"
                 f"/experiments/{quote_path_segment(exp_id)}"
             )
-            self._put(
-                path,
-                params={
-                    "format": "json",
-                    "event_type": "WEB_FORM",
-                    "event_action": "Modified subject",
-                },
-            )
+            self._move_experiment(exp_id, path)
 
             verify = self._get(
                 f"/data/experiments/{quote_path_segment(exp_id)}", params={"format": "json"}
@@ -548,6 +557,50 @@ class SubjectService(_SubjectSharingMixin):
         result["source_deleted"] = True
 
         return result
+
+    def _move_experiment(self, exp_id: str, path: str) -> None:
+        """Send one experiment's subject change, and confirm it from history.
+
+        XNAT can hold the request open while it re-runs the project's
+        anonymization over the session, which can take most of an hour, and
+        can answer 200 even when that anonymization failed. So the change
+        is not resent after a timeout or server error, and this returns
+        only after the experiment's history shows the subject change, and
+        any anonymization it started, complete. XNAT records that
+        anonymization only when it ends, and decides whether to run it
+        during the request, so after a reply that was lost it must show
+        complete too: where XNAT does not run it (an experiment that is not
+        an image session, or the site setting that turns it on is off), a
+        lost reply is never confirmed.
+
+        Raises:
+            UnconfirmedChangeError: If the change, or the anonymization it
+                started, is not confirmed finished in time. XNAT may still
+                be working on the experiment.
+            OperationError: If either ended in a failure.
+        """
+        change_and_confirm(
+            self.client,
+            exp_id,
+            lambda reason, read_timeout: self.client.put(
+                path,
+                params={
+                    "format": "json",
+                    "event_type": "WEB_FORM",
+                    "event_action": SUBJECT_CHANGE_ACTION,
+                    "event_reason": reason,
+                },
+                timeout=read_timeout,
+                max_retries=0,
+            ),
+            operation="merge",
+            what=f"subject change of {exp_id}",
+            action=SUBJECT_CHANGE_ACTION,
+            timeout=SUBJECT_CHANGE_TIMEOUT_SECONDS,
+            appear=SUBJECT_CHANGE_APPEAR_SECONDS,
+            poll=SUBJECT_CHANGE_POLL_SECONDS,
+            follow_up=ANONYMIZATION_AFTER_SUBJECT_CHANGE,
+        )
 
     def list_rows(
         self, project: str | None, columns: str | None = None

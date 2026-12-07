@@ -9,10 +9,14 @@ from xnatctl.core.exceptions import (
     ClientRequestError,
     InputValidationError,
     NetworkError,
+    OperationError,
     ResourceExistsError,
     ResourceNotFoundError,
+    RetryExhaustedError,
 )
 from xnatctl.models.subject import Subject
+from xnatctl.services import subjects as subjects_module
+from xnatctl.services.experiment_history import UnconfirmedChangeError
 from xnatctl.services.subjects import SubjectService
 
 
@@ -348,6 +352,7 @@ class TestSubjectMerge:
         mock_client.get.side_effect = get_side_effect
         mock_client.put.return_value = make_response("")
         mock_client.delete.return_value = make_response("")
+        _history_follows_puts(mock_client)
 
         service.merge_subjects("PROJ01", "SRC", "TGT")
 
@@ -418,6 +423,7 @@ class TestSubjectMerge:
 
         mock_client.get.side_effect = get_side_effect
         mock_client.put.return_value = make_response("")
+        _history_follows_puts(mock_client)
 
         with pytest.raises(RuntimeError, match="did not take effect"):
             service.merge_subjects("PROJ01", "SRC", "TGT")
@@ -456,10 +462,251 @@ class TestSubjectMerge:
 
         mock_client.get.side_effect = get_side_effect
         mock_client.put.return_value = make_response("")
+        _history_follows_puts(mock_client)
 
         with pytest.raises(RuntimeError, match="still attached to source"):
             service.merge_subjects("PROJ01", "SRC", "TGT")
 
+        mock_client.delete.assert_not_called()
+
+
+MINE = object()
+REASSIGN = "/data/projects/PROJ01/subjects/XNAT_S99999/experiments/EXP01"
+MOVED = "Modified subject"
+ANON = "Anonymization post subject change"
+
+
+def _reasons_sent(mock_client: MagicMock, exp_id: str) -> list[str]:
+    return [
+        c.kwargs["params"]["event_reason"]
+        for c in mock_client.put.call_args_list
+        if c.args[0].endswith(f"/experiments/{exp_id}")
+    ]
+
+
+def _history_follows_puts(mock_client: MagicMock) -> None:
+    """Serve each experiment's history with a completed subject change per PUT, tagged with it."""
+
+    def get_json(path: str, **kwargs: object) -> object:
+        reasons = _reasons_sent(mock_client, path.split("/")[3])
+        return {
+            "events": [
+                _event(100 + i, "Modified subject", "Complete", reason)
+                for i, reason in enumerate(reasons)
+            ]
+        }
+
+    mock_client.get_json.side_effect = get_json
+
+
+def _wire_one_experiment_merge(mock_client: MagicMock) -> list[list[dict]]:
+    """Wire a merge of SRC (one experiment, EXP01) into TGT that verifies cleanly.
+
+    Returns the list of history bodies ``get_json`` serves for EXP01, one per
+    call (the first is read before the change is sent); the last one
+    repeats. Rows whose reason is ``MINE`` carry the reason the change was
+    sent with.
+    """
+    source = {**SAMPLE_SUBJECT, "ID": "XNAT_S00001", "label": "SRC"}
+    target = {**SAMPLE_SUBJECT, "ID": "XNAT_S99999", "label": "TGT"}
+    src_listings: list[int] = []
+
+    def get_side_effect(path: str, **kwargs: object) -> MagicMock:
+        if "SRC" in path and "experiments" in path:
+            src_listings.append(1)
+            rows = [{"ID": "EXP01"}] if len(src_listings) == 1 else []
+            return make_response({"ResultSet": {"Result": rows}})
+        if "/data/experiments/EXP01" in path:
+            fields = {"ID": "EXP01", "subject_ID": "XNAT_S99999", "project": "PROJ01"}
+            return make_response({"items": [{"data_fields": fields, "meta": {}}]})
+        if "SRC" in path:
+            return make_response({"ResultSet": {"Result": [source]}})
+        if "TGT" in path:
+            return make_response({"ResultSet": {"Result": [target]}})
+        return make_response({"ResultSet": {"Result": []}})
+
+    history: list[list[dict]] = [[]]
+    reads: list[int] = []
+
+    def get_json(path: str, **kwargs: object) -> object:
+        assert path == "/data/experiments/EXP01/history"
+        reads.append(1)
+        sent = _reasons_sent(mock_client, "EXP01")
+        rows = history[min(len(reads), len(history)) - 1]
+        return {
+            "events": [
+                {
+                    **row,
+                    "event_reason": sent[-1]
+                    if row["event_reason"] is MINE
+                    else row["event_reason"],
+                }
+                for row in rows
+            ]
+        }
+
+    mock_client.get.side_effect = get_side_effect
+    mock_client.get_json.side_effect = get_json
+    mock_client.delete.return_value = make_response("")
+    return history
+
+
+def _event(event_id: int, action: str, status: str, reason: object = MINE) -> dict:
+    return {
+        "event_id": event_id,
+        "event_action": action,
+        "event_status": status,
+        "event_reason": reason,
+    }
+
+
+def _timed_out() -> RetryExhaustedError:
+    return RetryExhaustedError("request", 1, NetworkError("https://x", "504 Gateway Timeout"))
+
+
+class TestMergeSubjectChangeIsConfirmedFromHistory:
+    def _reassign_puts(self, mock_client: MagicMock) -> list:
+        return [c for c in mock_client.put.call_args_list if c.args[0] == REASSIGN]
+
+    def test_clean_reply_is_still_confirmed_from_history(
+        self, service: SubjectService, mock_client: MagicMock
+    ) -> None:
+        history = _wire_one_experiment_merge(mock_client)
+        history[:] = [[], [_event(100, "Modified subject", "Complete")]]
+        mock_client.put.return_value = make_response("")
+
+        result = service.merge_subjects("PROJ01", "SRC", "TGT")
+
+        assert result["experiments_moved"] == 1
+        [put] = self._reassign_puts(mock_client)
+        assert put.kwargs["max_retries"] == 0
+        assert put.kwargs["timeout"] == 14400
+        assert put.kwargs["params"]["event_reason"].startswith("xnatctl merge ")
+        assert mock_client.get_json.call_count == 2
+
+    def test_an_unusable_reply_body_is_not_parsed(
+        self, service: SubjectService, mock_client: MagicMock
+    ) -> None:
+        history = _wire_one_experiment_merge(mock_client)
+        history[:] = [[], [_event(100, "Modified subject", "Complete")]]
+        reply = make_response(text="not json")
+        reply.json.side_effect = ValueError("not json")
+        mock_client.put.return_value = reply
+
+        result = service.merge_subjects("PROJ01", "SRC", "TGT")
+
+        assert result["source_deleted"] is True
+        reply.json.assert_not_called()
+
+    def test_clean_reply_with_failed_anonymization_keeps_the_source(
+        self, service: SubjectService, mock_client: MagicMock
+    ) -> None:
+        history = _wire_one_experiment_merge(mock_client)
+        history[:] = [
+            [],
+            [
+                _event(100, "Modified subject", "Complete"),
+                _event(101, "Anonymization post subject change", "Failed"),
+            ],
+        ]
+        mock_client.put.return_value = make_response("")
+
+        with pytest.raises(OperationError, match="did not complete"):
+            service.merge_subjects("PROJ01", "SRC", "TGT")
+
+        mock_client.delete.assert_not_called()
+
+    def test_other_requests_on_the_experiment_do_not_hold_the_merge(
+        self, service: SubjectService, mock_client: MagicMock
+    ) -> None:
+        history = _wire_one_experiment_merge(mock_client)
+        history[:] = [
+            [],
+            [
+                _event(99, "Modified subject", "In Progress", reason="another request"),
+                _event(100, "Modified subject", "Complete"),
+                _event(101, "Uploaded File", "In Progress", reason=None),
+                _event(102, ANON, "Complete"),
+            ],
+        ]
+        mock_client.put.side_effect = _timed_out()
+
+        result = service.merge_subjects("PROJ01", "SRC", "TGT")
+
+        assert result["source_deleted"] is True
+
+    def test_timed_out_change_is_confirmed_from_history_not_resent(
+        self, service: SubjectService, mock_client: MagicMock
+    ) -> None:
+        # XNAT records the anonymization it re-runs only when it ends, so
+        # until then the history shows the subject change complete and
+        # nothing else.
+        history = _wire_one_experiment_merge(mock_client)
+        history[:] = [
+            [_event(90, "Uploaded File", "Complete", reason=None)],
+            [_event(100, MOVED, "Complete")],
+            [_event(100, MOVED, "Complete")],
+            [_event(100, MOVED, "Complete"), _event(101, ANON, "Complete")],
+        ]
+        mock_client.put.side_effect = _timed_out()
+
+        result = service.merge_subjects("PROJ01", "SRC", "TGT")
+
+        assert result["experiments_moved"] == 1
+        assert result["source_deleted"] is True
+        assert len(self._reassign_puts(mock_client)) == 1
+
+    def test_anonymization_still_running_at_the_cap_aborts_before_source_delete(
+        self,
+        service: SubjectService,
+        mock_client: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # XNAT decides during the request whether to re-run the
+        # anonymization, so after a lost reply its record is always needed.
+        monkeypatch.setattr(subjects_module, "SUBJECT_CHANGE_TIMEOUT_SECONDS", 600.0)
+        history = _wire_one_experiment_merge(mock_client)
+        history[:] = [[], [_event(100, MOVED, "Complete")]]
+        mock_client.put.side_effect = _timed_out()
+
+        with pytest.raises(UnconfirmedChangeError, match="records only when it ends"):
+            service.merge_subjects("PROJ01", "SRC", "TGT")
+
+        assert len(self._reassign_puts(mock_client)) == 1
+        mock_client.delete.assert_not_called()
+
+    def test_failed_follow_up_workflow_aborts_before_source_delete(
+        self, service: SubjectService, mock_client: MagicMock
+    ) -> None:
+        history = _wire_one_experiment_merge(mock_client)
+        history[:] = [
+            [],
+            [
+                _event(100, "Modified subject", "Complete"),
+                _event(101, "Anonymization post subject change", "Failed"),
+            ],
+        ]
+        mock_client.put.side_effect = _timed_out()
+
+        with pytest.raises(OperationError, match="did not complete"):
+            service.merge_subjects("PROJ01", "SRC", "TGT")
+
+        mock_client.delete.assert_not_called()
+
+    @pytest.mark.parametrize("put_fails", [True, False], ids=["request-failed", "clean-reply"])
+    def test_no_workflow_after_the_request_is_unconfirmed(
+        self, service: SubjectService, mock_client: MagicMock, put_fails: bool
+    ) -> None:
+        _wire_one_experiment_merge(mock_client)
+        if put_fails:
+            mock_client.put.side_effect = _timed_out()
+        else:
+            mock_client.put.return_value = make_response("")
+
+        with pytest.raises(UnconfirmedChangeError, match="no workflow for it appeared"):
+            service.merge_subjects("PROJ01", "SRC", "TGT")
+
+        assert len(self._reassign_puts(mock_client)) == 1
         mock_client.delete.assert_not_called()
 
 
