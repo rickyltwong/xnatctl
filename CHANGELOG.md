@@ -4,8 +4,39 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+**Breaking**
+
+- In the Python API, `SubjectService.rename_batch` and
+  `SubjectService.rename_pattern` now rename subjects the way
+  `subject rename` does, through the same code:
+  - `rename_pattern` must match the whole label; it matched only the start.
+    `{project}` in the template is the project ID.
+  - `rename_batch` keys are subject labels. An accession ID key is skipped
+    as "not found"; it was renamed.
+  - A new label that XNAT would refuse is skipped, with the reason, before
+    any request.
+  - A new label that another subject already has merges the subject into
+    that one with `merge_subjects`. Before, both methods sent a plain
+    rename into the taken label. `rename_pattern` skipped only a label that
+    two of its own matches shared, unless `merge=True`. The `merge`
+    argument is removed, and the `rename_batch` result gains a `merged`
+    list.
+  - A rename that XNAT refuses raises and ends the run. It was listed under
+    `errors` and the run went on; `errors` now lists the merges that
+    failed. A merge that cannot be confirmed finished raises
+    `UnconfirmedChangeError`. When a method raises, its result is lost: to
+    keep the record of what the run changed first, start the run with the
+    new `SubjectService.rename_run` and apply the pairs yourself.
+  - A subject that already has its new label is skipped as "already
+    matches". `rename_pattern` said "no change", and `rename_batch` sent
+    the rename.
+
 **Features**
 
+- New in the Python API: `SubjectService.rename_run` returns a
+  `SubjectRenameRun`, the engine behind `subject rename`. The run class,
+  `SubjectRenameOutcome` and `plan_pattern_renames` are in
+  `xnatctl.services.subjects` and are Provisional.
 - `resource download` can download selected files instead of the whole
   resource as one ZIP. `--include GLOB` must match a file's whole path in the
   resource or its whole file name; `*` also matches `/` and dotfiles, so
@@ -27,6 +58,18 @@ All notable changes to this project will be documented in this file.
 
 **Fixes**
 
+- `subject rename --dry-run` follows each label the run changes, so it
+  lists what the real run does:
+  - a second subject renamed into the label the first one takes is a
+    merge, not a rename;
+  - a subject renamed into a label that an earlier rename vacated is a
+    rename, not a merge;
+  - in `--mapping`, an entry whose old label an earlier entry creates is
+    applied, not skipped as "not found".
+
+  `--mapping` now gives the same "already matches" reason as the other
+  modes for a subject that has its new label already; it said "same
+  label". A label that XNAT lists twice in one project is handled once.
 - `session download` and `scan download` refuse a session ID of `CONIN$` or
   `CONOUT$` as the output directory name, on every platform, as they already
   refused `CON` and `NUL`. Windows reserves both names for the console.
