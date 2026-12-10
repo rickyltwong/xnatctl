@@ -166,6 +166,10 @@ xnatctl resource upload XNAT_E00001 MY_RESOURCE ./data/
 
 # Download resource
 xnatctl resource download XNAT_E00001 MY_RESOURCE --output-file ./output.zip
+
+# Download only matching files, kept under their paths in the resource
+xnatctl resource download XNAT_E00001 BIDS --include '*_T1w.nii.gz' --out ./bids
+xnatctl resource download XNAT_E00001 BIDS --grep 'neuromel|T1w' --dry-run
 ```
 
 ### Prearchive

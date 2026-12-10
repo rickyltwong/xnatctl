@@ -35,7 +35,7 @@ decision guide.
      - ``-E``, ``--scans``, ``-r`` / ``--resource``
    * - Download a single named resource (e.g., DICOM, NIFTI, BIDS)
      - ``resource download``
-     - positional ``SESSION_ID`` and ``RESOURCE_LABEL``, ``--scan``
+     - positional ``SESSION_ID`` and ``RESOURCE_LABEL``, ``--scan``, ``--include``, ``--grep``
 
 Start with ``session download`` when you need a full local copy. Switch to
 ``scan download`` when you only need a subset of scans. Use ``resource download``
@@ -250,8 +250,41 @@ To download a resource from a specific scan, add ``--scan``.
 
    $ xnatctl resource download XNAT_E00001 DICOM --scan 1 --output-file ./scan1_dicoms.zip
 
-The output is always a single ZIP file written to the path you specify with
+The output is a single ZIP file written to the path you specify with
 ``--output-file`` (``-f``).
+
+Selected files
+~~~~~~~~~~~~~~
+
+To pull only some files of a large resource, select them instead of passing
+``--output-file``:
+
+- ``--include GLOB`` matches a file's path in the resource, or its file name,
+  so ``--include '*_T1w.nii.gz'`` finds the file at any depth. Matching is
+  case-sensitive.
+- ``--grep REGEX`` searches the file's path in the resource.
+
+Both repeat, and a file is downloaded when any of them matches. Each match is
+written under its path in the resource below ``--out`` (default: the current
+directory), so a BIDS layout is kept:
+
+.. code-block:: console
+
+   $ xnatctl resource download XNAT_E00001 BIDS --include '*neuromel*' --out ./bids
+   $ ls ./bids/sub-01/ses-01/anat
+   sub-01_ses-01_neuromel.json  sub-01_ses-01_neuromel.nii.gz
+
+Add ``--dry-run`` to list the matches and their sizes without downloading:
+
+.. code-block:: console
+
+   $ xnatctl resource download XNAT_E00001 BIDS --grep 'neuromel|T1w' --dry-run
+
+If nothing matches, the command says so and exits 1. A file whose path would
+land outside ``--out``, or that cannot be written under its own name on every
+platform, fails on its own; the other files still download, and the command
+exits 1 and lists the failures. Selection works at every scope the command
+supports: a session, ``--scan``, ``-P`` and ``-P`` with ``-S``.
 
 
 JSON Output

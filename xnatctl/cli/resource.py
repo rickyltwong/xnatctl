@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import time
+from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
+from typing import ParamSpec, TypeVar
 
 import click
 
@@ -41,10 +45,13 @@ from xnatctl.models.hierarchy import (
     ScanRef,
     SubjectRef,
 )
-from xnatctl.models.progress import TransferItemResult, TransferSummary
+from xnatctl.models.progress import TransferItemResult, TransferSummary, transfer_status
 from xnatctl.services.admin import AdminService
-from xnatctl.services.downloads import stream_to_file
+from xnatctl.services.downloads import DownloadService, stream_to_file
 from xnatctl.services.hierarchy import HierarchyService
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 @click.group()
@@ -427,7 +434,9 @@ def resource_refresh(ctx: Context, uri: str, options: tuple[str, ...]) -> None:
     )
 
 
-def _reject_empty_output_file(ctx: click.Context, param: click.Parameter, value: str) -> str:
+def _reject_empty_output_file(
+    ctx: click.Context, param: click.Parameter, value: str | None
+) -> str | None:
     """Refuse ``--output-file ""`` while parsing, before any login.
 
     Only the empty string: a name made of spaces is a valid POSIX filename.
@@ -436,6 +445,58 @@ def _reject_empty_output_file(ctx: click.Context, param: click.Parameter, value:
     if value == "":
         raise click.BadParameter("cannot be empty")
     return value
+
+
+def _reject_empty_globs(
+    ctx: click.Context, param: click.Parameter, values: tuple[str, ...]
+) -> tuple[str, ...]:
+    del ctx, param
+    if "" in values:
+        raise click.BadParameter("cannot be empty")
+    return values
+
+
+def _compile_greps(
+    ctx: click.Context, param: click.Parameter, values: tuple[str, ...]
+) -> tuple[re.Pattern[str], ...]:
+    del ctx, param
+    compiled = []
+    for value in values:
+        if value == "":
+            raise click.BadParameter("cannot be empty")
+        try:
+            compiled.append(re.compile(value))
+        except re.error as e:
+            raise click.BadParameter(f"Invalid regex {value!r}: {e}") from e
+    return tuple(compiled)
+
+
+def _check_download_mode(f: Callable[P, R]) -> Callable[P, R]:
+    """Check the whole-ZIP and selected-files options agree, before any login.
+
+    ``--output-file`` is required only without ``--include``/``--grep``, which
+    Click cannot express, so the check runs here, outside ``require_auth``:
+    a command that cannot run still fails with a usage error and no login.
+    """
+
+    @wraps(f)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        selecting = bool(kwargs.get("includes") or kwargs.get("greps"))
+        if selecting and kwargs.get("out") is not None:
+            raise click.UsageError(
+                "--output-file downloads the whole resource as one ZIP; "
+                "with --include/--grep, name a directory with --out"
+            )
+        if not selecting:
+            if kwargs.get("out_dir") is not None or kwargs.get("dry_run"):
+                raise click.UsageError("--out and --dry-run need --include or --grep")
+            if kwargs.get("out") is None:
+                raise click.UsageError(
+                    "Missing option '--output-file' / '-f' (or select files with --include/--grep)."
+                )
+        return f(*args, **kwargs)
+
+    return wrapper
 
 
 @resource.command("download")
@@ -448,13 +509,45 @@ def _reject_empty_output_file(ctx: click.Context, param: click.Parameter, value:
     "-f",
     "out",
     type=click.Path(),
-    required=True,
+    default=None,
     callback=_reject_empty_output_file,
-    help="Output file path",
+    help="Output ZIP path for the whole resource (required without --include/--grep)",
+)
+@click.option(
+    "--include",
+    "includes",
+    multiple=True,
+    metavar="GLOB",
+    callback=_reject_empty_globs,
+    help=(
+        "Download only files whose path in the resource, or file name, matches "
+        "this glob (repeatable)"
+    ),
+)
+@click.option(
+    "--grep",
+    "greps",
+    multiple=True,
+    metavar="REGEX",
+    callback=_compile_greps,
+    help="Download only files whose path in the resource matches this regex (repeatable)",
+)
+@click.option(
+    "--out",
+    "out_dir",
+    type=click.Path(file_okay=False),
+    default=None,
+    help="Output directory for --include/--grep (default: current directory)",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="With --include/--grep, list the matching files and their sizes without downloading",
 )
 @click.option("--scan", help="Download from scan resource (requires a session)")
 @global_options
 @handle_errors
+@_check_download_mode
 @require_auth
 def resource_download(
     ctx: Context,
@@ -462,10 +555,18 @@ def resource_download(
     subject: str | None,
     session_id: str | None,
     resource_label: str | None,
-    out: str,
+    out: str | None,
+    includes: tuple[str, ...],
+    greps: tuple[re.Pattern[str], ...],
+    out_dir: str | None,
+    dry_run: bool,
     scan: str | None,
 ) -> None:
-    """Download a resource as ZIP from any hierarchy level.
+    """Download a resource as ZIP, or selected files from it, at any hierarchy level.
+
+    Without --include/--grep the whole resource is written as one ZIP to
+    --output-file. With them, only the matching files are downloaded, each
+    under its path in the resource below --out, so a BIDS layout is kept.
 
     \b
     Example:
@@ -473,6 +574,10 @@ def resource_download(
         xnatctl resource download XNAT_E00001 DICOM -f ./dicom.zip --scan 1
         xnatctl resource download -P MYPROJ TEMPLATEFLOW -f ./tf.zip
         xnatctl resource download -P MYPROJ -S SUB01 QC -f ./qc.zip
+        xnatctl resource download XNAT_E00001 BIDS --include '*neuromel*' --out ./bids
+        xnatctl resource download XNAT_E00001 BIDS --include '*_T1w.nii.gz' \\
+            --include '*_T1w.json' --out ./bids
+        xnatctl resource download XNAT_E00001 BIDS --grep 'neuromel|T1w' --dry-run
     """
     if resource_label is None:
         session_id, resource_label = None, session_id
@@ -488,15 +593,28 @@ def resource_download(
     if scan:
         scan = validate_scan_id(scan)
     resource_label = validate_resource_label(resource_label)
-    out_path = Path(out)
-    client = ctx.get_client()
 
     parent = _resolve_resource_parent(
         session_id=session_id, project_id=project_id, subject=subject, scan=scan
     )
-    url = HierarchyService.build_resource_path(
-        ResourceRef(parent=parent, resource_label=resource_label), "files"
-    )
+    ref = ResourceRef(parent=parent, resource_label=resource_label)
+
+    if out is None:
+        _download_selected_files(
+            ctx,
+            ref=ref,
+            includes=includes,
+            greps=greps,
+            out_dir=Path(out_dir if out_dir is not None else "."),
+            dry_run=dry_run,
+            session_id=session_id,
+            project_id=project_id,
+        )
+        return
+
+    out_path = Path(out)
+    client = ctx.get_client()
+    url = HierarchyService.build_resource_path(ref, "files")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -543,3 +661,107 @@ def resource_download(
         ).emit()
     else:
         print_success(f"Downloaded to {out_path}")
+
+
+def _download_selected_files(
+    ctx: Context,
+    *,
+    ref: ResourceRef,
+    includes: tuple[str, ...],
+    greps: tuple[re.Pattern[str], ...],
+    out_dir: Path,
+    dry_run: bool,
+    session_id: str | None,
+    project_id: str | None,
+) -> None:
+    service = DownloadService(ctx.get_client())
+    start = time.time()
+
+    def summary(items: list[TransferItemResult], *, files: int, byte_count: int) -> TransferSummary:
+        failed = sum(1 for item in items if item.status == "failed")
+        return TransferSummary(
+            operation="download",
+            session_id=session_id,
+            project=project_id,
+            output_dir=str(out_dir),
+            files=files,
+            bytes=byte_count,
+            duration_seconds=round(time.time() - start, 3),
+            status=transfer_status(succeeded=files, failed=failed),
+            items=items,
+        )
+
+    try:
+        files = service.find_resource_files(ref, globs=includes, patterns=greps)
+    except Exception as exc:
+        if ctx.output_format == OutputFormat.JSON and not dry_run:
+            summary(
+                [TransferItemResult(id=ref.resource_label, status="failed", error=str(exc))],
+                files=0,
+                byte_count=0,
+            ).emit()
+        raise
+
+    if not files:
+        filters = [
+            *(f"--include {g!r}" for g in includes),
+            *(f"--grep {p.pattern!r}" for p in greps),
+        ]
+        message = f"No file in resource {ref.resource_label} matches {' or '.join(filters)}"
+        if ctx.output_format == OutputFormat.JSON and not dry_run:
+            summary(
+                [TransferItemResult(id=ref.resource_label, status="failed", error=message)],
+                files=0,
+                byte_count=0,
+            ).emit()
+        print_error(message)
+        raise SystemExit(1)
+
+    if dry_run:
+        print_output(
+            [{"path": f.path, "size": f.size} for f in files],
+            format=ctx.output_format,
+            columns=["path", "size"],
+            column_labels={"path": "Path", "size": "Bytes"},
+            quiet=ctx.quiet,
+            id_field="path",
+        )
+        total_mb = sum(f.size or 0 for f in files) / (1024 * 1024)
+        click.echo(
+            f"[DRY-RUN] Would download {_files(len(files))} ({total_mb:.1f} MB) to {out_dir}",
+            err=True,
+        )
+        return
+
+    with create_progress() as progress:
+        task = progress.add_task(f"Downloading {ref.resource_label}...", total=len(files))
+        results = service.download_resource_files(
+            ref, files, out_dir, on_file_done=lambda _result: progress.advance(task)
+        )
+
+    failed = [r for r in results if r.error is not None]
+    succeeded = len(results) - len(failed)
+    if ctx.output_format == OutputFormat.JSON:
+        summary(
+            [
+                TransferItemResult(
+                    id=r.path, status="failed" if r.error else "success", error=r.error
+                )
+                for r in results
+            ],
+            files=succeeded,
+            byte_count=sum(r.bytes_written or 0 for r in results),
+        ).emit()
+
+    if failed:
+        print_error(f"Failed to download {len(failed)} of {_files(len(results))}:")
+        for r in failed:
+            click.echo(f"  - {r.path}: {r.error}", err=True)
+        raise SystemExit(1)
+
+    if ctx.output_format != OutputFormat.JSON:
+        print_success(f"Downloaded {_files(succeeded)} to {out_dir}")
+
+
+def _files(count: int) -> str:
+    return f"{count} file" if count == 1 else f"{count} files"
