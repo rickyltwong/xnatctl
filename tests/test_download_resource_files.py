@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 
+from xnatctl.core.client import XNATClient
 from xnatctl.core.exceptions import (
     NetworkError,
     PermissionDeniedError,
@@ -320,6 +322,11 @@ HOSTILE_PATHS = [
     "a\x00b.txt",
     "a\nb.txt",
     "a\x1fb.txt",
+    "...",
+    "a/.../b.txt",
+    " ",
+    "a/ /b.txt",
+    "a/　/b.txt",
 ]
 HOSTILE_IDS = [
     "parent",
@@ -331,6 +338,11 @@ HOSTILE_IDS = [
     "nul",
     "newline",
     "control",
+    "dots-only",
+    "nested-dots-only",
+    "space-only",
+    "nested-space-only",
+    "nested-ideographic-space-only",
 ]
 ORDINARY_PATHS = [
     ".bidsignore",
@@ -356,6 +368,10 @@ WINDOWS_ONLY_PATHS = [
     "logs/nul.txt",
     "com1.log",
     "LPT9",
+    "nul .txt",
+    "logs/con  .tar.gz",
+    "CONIN$",
+    "conout$.log",
 ]
 
 
@@ -439,7 +455,8 @@ class TestFindResourceFiles:
 
         flagged = {f.path: f.error for f in files}
         assert flagged["ok.txt"] is None
-        assert flagged[hostile] is not None and "Invalid path" in flagged[hostile]
+        # The reason only: the path is shown beside it, escaped where needed.
+        assert flagged[hostile] is not None and flagged[hostile].startswith("the server's path ")
 
     @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
     def test_a_symlink_inside_the_output_directory_is_not_followed_out(
@@ -573,14 +590,27 @@ class TestDownloadResourceFiles:
         assert urls == []
 
     def test_each_path_segment_is_url_quoted(self, tmp_path: Path) -> None:
-        url = f"{BASE}/my%20dir/a%23b%3Fc.txt"
+        url = f"{BASE}/my%20dir/a%23b.txt"
         client, urls = _client_streaming({url: b"x"})
 
         DownloadService(client).download_resource_files(
-            SESSION_BIDS, [SelectedFile(path="my dir/a#b?c.txt", size=1)], tmp_path
+            SESSION_BIDS, [SelectedFile(path="my dir/a#b.txt", size=1)], tmp_path
         )
 
         assert urls == [url]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows refuses '?' in a name")
+    def test_a_question_mark_is_url_quoted(self, tmp_path: Path) -> None:
+        url = f"{BASE}/a%3Fb.txt"
+        client, urls = _client_streaming({url: b"x"})
+
+        outcome = DownloadService(client).download_resource_files(
+            SESSION_BIDS, [SelectedFile(path="a?b.txt", size=1)], tmp_path
+        )
+
+        assert outcome.results[0].error is None
+        assert urls == [url]
+        assert (tmp_path / "a?b.txt").read_bytes() == b"x"
 
     def test_a_project_resource_downloads_from_the_project(self, tmp_path: Path) -> None:
         url = "/data/projects/P1/resources/TEMPLATEFLOW/files/tpl/a.nii.gz"
@@ -619,7 +649,8 @@ class TestDownloadResourceFiles:
 
         outcome = DownloadService(client).download_resource_files(SESSION_BIDS, files, out)
 
-        assert outcome.results[0].error is not None
+        refused = outcome.results[0].error
+        assert refused is not None and refused.startswith("the server's path ")
         assert outcome.results[1].error is None
         assert urls == [f"{BASE}/ok.txt"]
         assert sorted(p.name for p in tmp_path.rglob("*")) == ["ok.txt", "out"]
@@ -719,3 +750,58 @@ class TestDownloadResourceFiles:
         )
 
         assert seen == ["a.txt"]
+
+
+def _real_client(handler: Callable[[httpx.Request], httpx.Response]) -> XNATClient:
+    client = XNATClient(base_url=URL, session_token="TOKEN", max_retries=2)
+    client._client = httpx.Client(base_url=client.base_url, transport=httpx.MockTransport(handler))
+    return client
+
+
+class TestStopRulesThroughTheClient:
+    """The stop rules against the errors the real client raises, retry ladder included."""
+
+    FILES = [SelectedFile(path="a.txt", size=1), SelectedFile(path="b.txt", size=1)]
+
+    def test_a_connect_timeout_stops_the_run(self, tmp_path: Path) -> None:
+        requested: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requested.append(request.url.path)
+            raise httpx.ConnectTimeout("connect timed out", request=request)
+
+        outcome = DownloadService(_real_client(handler)).download_resource_files(
+            SESSION_BIDS, self.FILES, tmp_path
+        )
+
+        assert isinstance(outcome.stopped_by, RequestTimeoutError)
+        assert isinstance(outcome.stopped_by.__cause__, httpx.ConnectTimeout)
+        assert [(r.path, r.not_attempted) for r in outcome.results] == [
+            ("a.txt", False),
+            ("b.txt", True),
+        ]
+        assert requested == [f"{BASE}/a.txt"]
+
+    def test_a_503_that_outlasts_the_retries_stops_the_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("xnatctl.core.transport.time.sleep", lambda _seconds: None)
+        requested: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requested.append(request.url.path)
+            return httpx.Response(503, text="busy")
+
+        outcome = DownloadService(_real_client(handler)).download_resource_files(
+            SESSION_BIDS, self.FILES, tmp_path
+        )
+
+        assert isinstance(outcome.stopped_by, RetryExhaustedError)
+        assert isinstance(outcome.stopped_by.last_error, ServerError)
+        assert outcome.stopped_by.last_error.status_code == 503
+        assert [(r.path, r.not_attempted) for r in outcome.results] == [
+            ("a.txt", False),
+            ("b.txt", True),
+        ]
+        assert requested == [f"{BASE}/a.txt"] * 3
+        assert not (tmp_path / "a.txt").exists()

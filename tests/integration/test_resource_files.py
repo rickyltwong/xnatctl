@@ -26,8 +26,20 @@ FILES = {
 }
 
 
+def _listing(xnat_client: Any, project: str) -> list[dict[str, Any]]:
+    data = xnat_client.get_json(f"/data/projects/{project}/resources/{LABEL}/files")
+    return list(data["ResultSet"]["Result"])
+
+
 @pytest.fixture(scope="module")
 def resource(xnat_client: Any, integration_project: str, tmp_path_factory: Any) -> Any:
+    """Upload FILES to a project resource and check the server catalogued each with an MD5.
+
+    The resource is created first, as ``resource upload`` does, so the
+    upload never depends on XNAT creating it on the fly. A server with
+    checksums off fails here, naming the setting, rather than as a digest
+    mismatch further down.
+    """
     from xnatctl.models.hierarchy import ProjectRef, ResourceRef
     from xnatctl.services.resources import ResourceService
 
@@ -38,23 +50,35 @@ def resource(xnat_client: Any, integration_project: str, tmp_path_factory: Any) 
         path.write_bytes(body)
 
     parent = ProjectRef(project_id=integration_project)
-    ResourceService(xnat_client).upload_directory(
-        resource_label=LABEL, directory_path=source, parent=parent
+    service = ResourceService(xnat_client)
+    service.create(resource_label=LABEL, parent=parent)
+    service.upload_directory(resource_label=LABEL, directory_path=source, parent=parent)
+
+    rows = _listing(xnat_client, integration_project)
+    listed = sorted(str(row.get("URI", "")).rsplit("/files/", 1)[-1] for row in rows)
+    if listed != sorted(FILES):
+        pytest.fail(f"the upload left {listed} in resource {LABEL}, expected {sorted(FILES)}")
+    undigested = sorted(
+        str(row["URI"]).rsplit("/files/", 1)[-1] for row in rows if not row.get("digest")
     )
+    if undigested:
+        pytest.fail(
+            f"the server catalogued {undigested} without an MD5 digest; these tests need "
+            "checksums on when the files are uploaded (GET /xapi/siteConfig/checksums "
+            "must be true)"
+        )
     return ResourceRef(parent=parent, resource_label=LABEL)
 
 
 def test_the_listing_has_a_nested_uri_and_an_md5_for_every_file(
     xnat_client: Any, integration_project: str, resource: Any
 ) -> None:
-    data = xnat_client.get_json(f"/data/projects/{integration_project}/resources/{LABEL}/files")
-    rows = data["ResultSet"]["Result"]
+    rows = _listing(xnat_client, integration_project)
 
     uris = sorted(row["URI"] for row in rows)
-    assert len(uris) == len(FILES), uris
     assert all(re.search(r"/resources/[^/]+/files/", uri) for uri in uris), uris
     assert any(uri.endswith("/files/sub-01/ses-01/anat/my file.json") for uri in uris), uris
-    digests = {row["URI"].rsplit("/files/", 1)[1]: row.get("digest") for row in rows}
+    digests = {row["URI"].rsplit("/files/", 1)[1]: row["digest"] for row in rows}
     assert digests == {rel: hashlib.md5(body).hexdigest() for rel, body in FILES.items()}
 
 

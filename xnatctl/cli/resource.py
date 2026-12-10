@@ -750,14 +750,16 @@ def _download_selected_files(
                 for r in results
             ],
             files=succeeded,
-            byte_count=sum(r.bytes_written or 0 for r in results),
+            # Only the files counted in ``files``: one kept after an MD5
+            # difference is written but failed, so it is in neither.
+            byte_count=sum(r.bytes_written or 0 for r in results if r.error is None),
         )
 
     failed = [r for r in results if r.error is not None and not r.not_attempted]
     if failed:
         print_error(f"Failed to download {len(failed)} of {_files(len(results))}:")
         for r in failed:
-            click.echo(f"  - {r.path}: {r.error}", err=True)
+            click.echo(f"  - {_shown(r.path)}: {_shown(r.error or '')}", err=True)
     if outcome.stopped_by is not None:
         not_attempted = sum(1 for r in results if r.not_attempted)
         click.echo(
@@ -801,7 +803,10 @@ def _print_selected_files_plan(
         print_output([row for row in rows if row["error"] is None], quiet=True, id_field="path")
     else:
         print_output(
-            rows,
+            [
+                {"path": _shown(f.path), "size": f.size, "error": f.error and _shown(f.error)}
+                for f in files
+            ],
             format=ctx.output_format,
             columns=["path", "size", "error"] if refused else ["path", "size"],
             column_labels={"path": "Path", "size": "Bytes", "error": "Refused"},
@@ -818,3 +823,12 @@ def _print_selected_files_plan(
 
 def _files(count: int) -> str:
     return f"{count} file" if count == 1 else f"{count} files"
+
+
+def _shown(text: str) -> str:
+    """*text* as it is safe to echo: Python-escaped if any character is unprintable.
+
+    A server's file path can carry a newline or a terminal escape sequence;
+    echoed raw, it would break a one-line-per-file list or drive the terminal.
+    """
+    return text if text.isprintable() else repr(text)
