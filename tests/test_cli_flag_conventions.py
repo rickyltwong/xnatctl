@@ -352,10 +352,13 @@ class TestRemovedSpellings:
 
 
 class TestRequiredValuesAreCheckedBeforeLogin:
-    """The options the removed aliases used to feed are now required by Click.
+    """The options the removed aliases used to feed are now required.
 
-    A missing or blank value is a usage error (exit 2) raised while parsing,
-    so no client is built and no login happens for a command that cannot run.
+    A missing or blank value is a usage error (exit 2) raised before login,
+    so no client is built for a command that cannot run. Click enforces it
+    while parsing, except ``resource download --output-file``, which is
+    required only without ``--include``/``--grep`` and so is checked by the
+    command itself, still before login.
     """
 
     @pytest.mark.parametrize(
