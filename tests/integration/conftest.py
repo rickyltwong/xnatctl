@@ -107,7 +107,9 @@ def _prepare_server(url: str, auth: tuple[str, str], deadline: float) -> tuple[b
     return None if last else None
 
 
-def _speed_up_archiving(url: str, user: str, password: str) -> None:
+def _configure_fresh_site(url: str, user: str, password: str) -> None:
+    # Shorter archive timers keep runs fast; checksums make XNAT record an
+    # MD5 for each uploaded file, which test_resource_files checks.
     try:
         httpx.post(
             f"{url}/xapi/siteConfig",
@@ -116,11 +118,12 @@ def _speed_up_archiving(url: str, user: str, password: str) -> None:
                 "sessionXmlRebuilderInterval": 1,
                 "sessionXmlRebuilderRepeat": 10000,
                 "sessionArchiveTimeoutInterval": 60,
+                "checksums": True,
             },
             timeout=60,
         ).raise_for_status()
     except httpx.HTTPError as exc:
-        print(f"\nWARNING: could not shorten the archive timers, runs will be slow: {exc}")
+        print(f"\nWARNING: could not configure the new site, runs will be slow: {exc}")
 
 
 @pytest.fixture(scope="session")
@@ -134,7 +137,7 @@ def xnat_server(server_url: str, credentials: tuple[str, str]) -> str:
         )
     initialized_here, _ = ready
     if initialized_here:
-        _speed_up_archiving(server_url, *credentials)
+        _configure_fresh_site(server_url, *credentials)
     print(f"\nintegration tier: XNAT {_server_version(server_url)} at {server_url}")
     return server_url
 
