@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from xnatctl.core.exceptions import ResourceNotFoundError, SessionExpiredError
+from xnatctl.core.exceptions import (
+    DownloadError,
+    PermissionDeniedError,
+    ResourceNotFoundError,
+    RetryExhaustedError,
+    ServerUnreachableError,
+    SessionExpiredError,
+)
 from xnatctl.models.hierarchy import ExperimentRef, ProjectRef, ResourceRef, ScanRef
 from xnatctl.services.downloads import (
     DownloadService,
@@ -17,15 +26,25 @@ from xnatctl.services.downloads import (
 )
 
 SESSION_URI = "/data/experiments/XNAT_E00001/resources/1234/files"
+BASE = "/data/experiments/XNAT_E00001/resources/BIDS/files"
 
 
-def _row(rel: str, size: int | str | None = 10, *, uri_prefix: str = SESSION_URI) -> dict:
-    return {
+def _row(
+    rel: str,
+    size: int | str | None = 10,
+    *,
+    uri_prefix: str = SESSION_URI,
+    digest: str | None = None,
+) -> dict:
+    row = {
         "Name": rel.rsplit("/", 1)[-1],
         "Size": size,
         "URI": f"{uri_prefix}/{rel}",
         "collection": "BIDS",
     }
+    if digest is not None:
+        row["digest"] = digest
+    return row
 
 
 BIDS_ROWS = [
@@ -39,6 +58,10 @@ BIDS_ROWS = [
 
 def _paths(files: list[SelectedFile]) -> list[str]:
     return [f.path for f in files]
+
+
+def _md5(body: bytes) -> str:
+    return hashlib.md5(body).hexdigest()
 
 
 class TestSelectResourceFiles:
@@ -62,10 +85,18 @@ class TestSelectResourceFiles:
 
         assert _paths(files) == ["sub-01/ses-01/anat/sub-01_ses-01_neuromel.json"]
 
-    def test_a_glob_with_a_directory_matches_only_that_directory(self) -> None:
-        files = select_resource_files(BIDS_ROWS, globs=["sub-01/ses-01/func/*"], patterns=[])
+    def test_a_glob_with_a_directory_is_anchored_at_the_resource_root(self) -> None:
+        assert select_resource_files(BIDS_ROWS, globs=["anat/*"], patterns=[]) == []
+        files = select_resource_files(BIDS_ROWS, globs=["*/func/*"], patterns=[])
 
         assert _paths(files) == ["sub-01/ses-01/func/sub-01_ses-01_task-rest_bold.nii.gz"]
+
+    def test_a_star_matches_a_leading_dot(self) -> None:
+        rows = [_row(".bidsignore"), _row(".heudiconv/01/info/dicominfo.tsv"), _row("a.txt")]
+
+        files = select_resource_files(rows, globs=["*"], patterns=[])
+
+        assert _paths(files) == [".bidsignore", ".heudiconv/01/info/dicominfo.tsv", "a.txt"]
 
     def test_globs_are_case_sensitive(self) -> None:
         assert select_resource_files(BIDS_ROWS, globs=["*NEUROMEL*"], patterns=[]) == []
@@ -90,6 +121,11 @@ class TestSelectResourceFiles:
             "sub-01/ses-01/anat/sub-01_ses-01_neuromel.json",
         ]
 
+    def test_a_regex_matches_the_directory_part(self) -> None:
+        files = select_resource_files(BIDS_ROWS, globs=[], patterns=[re.compile("/func/")])
+
+        assert _paths(files) == ["sub-01/ses-01/func/sub-01_ses-01_task-rest_bold.nii.gz"]
+
     def test_globs_and_regexes_combine_as_a_union(self) -> None:
         files = select_resource_files(
             BIDS_ROWS, globs=["dataset_description.json"], patterns=[re.compile("bold")]
@@ -103,12 +139,36 @@ class TestSelectResourceFiles:
     def test_no_match_selects_nothing(self) -> None:
         assert select_resource_files(BIDS_ROWS, globs=["*.tsv"], patterns=[]) == []
 
-    def test_a_row_listed_twice_is_selected_once(self) -> None:
+    def test_a_row_repeated_with_the_same_content_is_selected_once(self) -> None:
         rows = [*BIDS_ROWS, _row("dataset_description.json", 100)]
 
         files = select_resource_files(rows, globs=["dataset_*"], patterns=[])
 
-        assert _paths(files) == ["dataset_description.json"]
+        assert files == [SelectedFile(path="dataset_description.json", size=100)]
+
+    def test_a_path_listed_twice_with_different_content_is_refused(self) -> None:
+        rows = [
+            _row("a.txt", 1, digest=_md5(b"a")),
+            _row("a.txt", 1, digest=_md5(b"b")),
+        ]
+
+        files = select_resource_files(rows, globs=["*"], patterns=[])
+
+        assert len(files) == 1
+        assert files[0].path == "a.txt"
+        assert files[0].error is not None and "listed 2 times" in files[0].error
+
+    def test_paths_that_differ_only_in_case_are_all_refused(self) -> None:
+        rows = [_row("doc/README"), _row("doc/readme"), _row("doc/other")]
+
+        files = select_resource_files(rows, globs=["*"], patterns=[])
+
+        assert [(f.path, f.error is not None) for f in files] == [
+            ("doc/README", True),
+            ("doc/other", False),
+            ("doc/readme", True),
+        ]
+        assert files[0].error is not None and "letter case" in files[0].error
 
     @pytest.mark.parametrize(
         "uri_prefix",
@@ -135,12 +195,21 @@ class TestSelectResourceFiles:
 
         assert _paths(files) == ["files/resources/x/files/report.txt"]
 
-    def test_a_row_without_a_usable_uri_falls_back_to_its_name(self) -> None:
-        rows = [{"Name": "notes.txt", "Size": 5}, {"Name": "other.txt", "URI": "/odd/path"}]
+    @pytest.mark.parametrize(
+        "row",
+        [
+            {"Name": "notes.txt", "Size": 5},
+            {"Name": "notes.txt", "Size": 5, "URI": "/odd/path/notes.txt"},
+            {"Name": "notes.txt", "Size": 5, "URI": f"{SESSION_URI}/"},
+        ],
+        ids=["no-uri", "unparsable-uri", "uri-without-a-path"],
+    )
+    def test_a_row_without_a_usable_uri_is_refused_not_flattened(self, row: dict) -> None:
+        files = select_resource_files([row], globs=["*.txt"], patterns=[])
 
-        files = select_resource_files(rows, globs=["*.txt"], patterns=[])
-
-        assert _paths(files) == ["notes.txt", "other.txt"]
+        assert len(files) == 1
+        assert files[0].path == "notes.txt"
+        assert files[0].error is not None and "no usable URI" in files[0].error
 
     def test_an_unparsable_size_is_reported_as_unknown(self) -> None:
         rows = [_row("a.txt", size=""), _row("b.txt", size="n/a")]
@@ -148,6 +217,13 @@ class TestSelectResourceFiles:
         files = select_resource_files(rows, globs=["*"], patterns=[])
 
         assert [f.size for f in files] == [None, None]
+
+    def test_only_an_md5_digest_is_kept(self) -> None:
+        rows = [_row("a.txt", digest=_md5(b"a").upper()), _row("b.txt", digest="sha256:abc")]
+
+        files = select_resource_files(rows, globs=["*"], patterns=[])
+
+        assert [f.digest for f in files] == [_md5(b"a").upper(), None]
 
 
 def _client_streaming(bodies: dict[str, bytes]) -> tuple[MagicMock, list[str]]:
@@ -172,22 +248,50 @@ def _client_streaming(bodies: dict[str, bytes]) -> tuple[MagicMock, list[str]]:
 
 SESSION_BIDS = ResourceRef(parent=ExperimentRef(experiment="XNAT_E00001"), resource_label="BIDS")
 
+HOSTILE_PATHS = [
+    "../escape.txt",
+    "a/../../escape.txt",
+    "/etc/escape.txt",
+    "a//b.txt",
+    "./a.txt",
+    "C:/escape.txt",
+    "a\\..\\escape.txt",
+    "a\x00b.txt",
+]
+HOSTILE_IDS = [
+    "parent",
+    "nested-parent",
+    "absolute",
+    "empty-segment",
+    "dot-segment",
+    "drive",
+    "backslash",
+    "nul",
+]
+ORDINARY_PATHS = [
+    ".bidsignore",
+    ".heudiconv/01/info/dicominfo.tsv",
+    "code/aux.py",
+    "derivatives/sub-01/mask.nii.gz",
+]
+WINDOWS_ONLY_REFUSED = "logs/run_2026-01-01T12:00:00.log"
+
 
 class TestFindResourceFiles:
-    def test_lists_the_resource_and_filters_the_rows(self) -> None:
+    def test_lists_the_resource_and_filters_the_rows(self, tmp_path: Path) -> None:
         client = MagicMock()
         client.get_json.return_value = {"ResultSet": {"Result": BIDS_ROWS}}
 
         files = DownloadService(client).find_resource_files(
-            SESSION_BIDS, globs=["*neuromel.json"], patterns=[]
+            SESSION_BIDS, globs=["*neuromel.json"], patterns=[], output_dir=tmp_path
         )
 
-        client.get_json.assert_called_once_with(
-            "/data/experiments/XNAT_E00001/resources/BIDS/files"
-        )
-        assert _paths(files) == ["sub-01/ses-01/anat/sub-01_ses-01_neuromel.json"]
+        client.get_json.assert_called_once_with(BASE)
+        assert files == [
+            SelectedFile(path="sub-01/ses-01/anat/sub-01_ses-01_neuromel.json", size=3000)
+        ]
 
-    def test_a_scan_resource_lists_under_the_scan(self) -> None:
+    def test_a_scan_resource_lists_under_the_scan(self, tmp_path: Path) -> None:
         client = MagicMock()
         client.get_json.return_value = {"ResultSet": {"Result": []}}
         ref = ResourceRef(
@@ -195,47 +299,144 @@ class TestFindResourceFiles:
             resource_label="DICOM",
         )
 
-        DownloadService(client).find_resource_files(ref, globs=["*"], patterns=[])
+        DownloadService(client).find_resource_files(
+            ref, globs=["*"], patterns=[], output_dir=tmp_path
+        )
 
         client.get_json.assert_called_once_with(
             "/data/experiments/XNAT_E00001/scans/3/resources/DICOM/files"
         )
 
+    @pytest.mark.parametrize(
+        "payload",
+        [{}, {"ResultSet": {}}, {"ResultSet": {"Result": "none"}}, {"error": "x"}, "text"],
+        ids=["empty-object", "no-result", "result-not-a-list", "other-object", "string"],
+    )
+    def test_a_listing_that_is_not_a_result_set_is_an_error(
+        self, tmp_path: Path, payload: object
+    ) -> None:
+        client = MagicMock()
+        client.get_json.return_value = payload
+
+        with pytest.raises(DownloadError, match="not a ResultSet"):
+            DownloadService(client).find_resource_files(
+                SESSION_BIDS, globs=["*"], patterns=[], output_dir=tmp_path
+            )
+
+    @pytest.mark.parametrize("hostile", HOSTILE_PATHS, ids=HOSTILE_IDS)
+    def test_a_path_that_cannot_be_placed_is_flagged_before_download(
+        self, tmp_path: Path, hostile: str
+    ) -> None:
+        client = MagicMock()
+        client.get_json.return_value = {"ResultSet": {"Result": [_row(hostile), _row("ok.txt")]}}
+
+        files = DownloadService(client).find_resource_files(
+            SESSION_BIDS, globs=["*"], patterns=[], output_dir=tmp_path
+        )
+
+        flagged = {f.path: f.error for f in files}
+        assert flagged["ok.txt"] is None
+        assert flagged[hostile] is not None and "Invalid path" in flagged[hostile]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_a_symlink_inside_the_output_directory_is_not_followed_out(
+        self, tmp_path: Path
+    ) -> None:
+        out = tmp_path / "out"
+        outside = tmp_path / "outside"
+        out.mkdir()
+        outside.mkdir()
+        (out / "link").symlink_to(outside, target_is_directory=True)
+        client = MagicMock()
+        client.get_json.return_value = {"ResultSet": {"Result": [_row("link/x.txt")]}}
+
+        files = DownloadService(client).find_resource_files(
+            SESSION_BIDS, globs=["*"], patterns=[], output_dir=out
+        )
+
+        assert files[0].error is not None and "outside the output directory" in files[0].error
+
+    @pytest.mark.parametrize("ordinary", ORDINARY_PATHS)
+    def test_dotfiles_and_ordinary_names_are_not_flagged(
+        self, tmp_path: Path, ordinary: str
+    ) -> None:
+        client = MagicMock()
+        client.get_json.return_value = {"ResultSet": {"Result": [_row(ordinary)]}}
+
+        files = DownloadService(client).find_resource_files(
+            SESSION_BIDS, globs=["*"], patterns=[], output_dir=tmp_path
+        )
+
+        assert files == [SelectedFile(path=ordinary, size=10)]
+
+    def test_a_colon_is_flagged_only_on_windows(self, tmp_path: Path) -> None:
+        client = MagicMock()
+        client.get_json.return_value = {"ResultSet": {"Result": [_row(WINDOWS_ONLY_REFUSED)]}}
+
+        files = DownloadService(client).find_resource_files(
+            SESSION_BIDS, globs=["*"], patterns=[], output_dir=tmp_path
+        )
+
+        if sys.platform == "win32":
+            assert files[0].error is not None and "Windows" in files[0].error
+        else:
+            assert files[0].error is None
+
 
 class TestDownloadResourceFiles:
     def test_each_file_lands_under_its_relative_path(self, tmp_path: Path) -> None:
-        base = "/data/experiments/XNAT_E00001/resources/BIDS/files"
         client, urls = _client_streaming(
-            {
-                f"{base}/sub-01/ses-01/anat/a.json": b"{}",
-                f"{base}/top.txt": b"hello",
-            }
+            {f"{BASE}/sub-01/ses-01/anat/a.json": b"{}", f"{BASE}/top.txt": b"hello"}
         )
         files = [
             SelectedFile(path="sub-01/ses-01/anat/a.json", size=2),
             SelectedFile(path="top.txt", size=5),
         ]
 
-        results = DownloadService(client).download_resource_files(SESSION_BIDS, files, tmp_path)
+        outcome = DownloadService(client).download_resource_files(SESSION_BIDS, files, tmp_path)
 
         assert (tmp_path / "sub-01" / "ses-01" / "anat" / "a.json").read_bytes() == b"{}"
         assert (tmp_path / "top.txt").read_bytes() == b"hello"
-        assert [(r.path, r.bytes_written, r.error) for r in results] == [
+        assert [(r.path, r.bytes_written, r.error) for r in outcome.results] == [
             ("sub-01/ses-01/anat/a.json", 2, None),
             ("top.txt", 5, None),
         ]
-        assert urls == [f"{base}/sub-01/ses-01/anat/a.json", f"{base}/top.txt"]
+        assert outcome.stopped_by is None
+        assert urls == [f"{BASE}/sub-01/ses-01/anat/a.json", f"{BASE}/top.txt"]
+
+    @pytest.mark.parametrize("ordinary", ORDINARY_PATHS)
+    def test_dotfiles_and_ordinary_names_download(self, tmp_path: Path, ordinary: str) -> None:
+        client, _ = _client_streaming({f"{BASE}/{ordinary}": b"x"})
+
+        outcome = DownloadService(client).download_resource_files(
+            SESSION_BIDS, [SelectedFile(path=ordinary, size=1)], tmp_path
+        )
+
+        assert outcome.results[0].error is None
+        assert tmp_path.joinpath(*ordinary.split("/")).read_bytes() == b"x"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="':' is refused on Windows")
+    def test_a_colon_in_a_name_downloads_on_posix(self, tmp_path: Path) -> None:
+        url = f"{BASE}/logs/run_2026-01-01T12%3A00%3A00.log"
+        client, urls = _client_streaming({url: b"log"})
+
+        outcome = DownloadService(client).download_resource_files(
+            SESSION_BIDS, [SelectedFile(path=WINDOWS_ONLY_REFUSED, size=3)], tmp_path
+        )
+
+        assert outcome.results[0].error is None
+        assert urls == [url]
+        assert (tmp_path / "logs" / "run_2026-01-01T12:00:00.log").read_bytes() == b"log"
 
     def test_each_path_segment_is_url_quoted(self, tmp_path: Path) -> None:
-        url = "/data/experiments/XNAT_E00001/resources/BIDS/files/my%20dir/a%23b.txt"
+        url = f"{BASE}/my%20dir/a%23b%3Fc.txt"
         client, urls = _client_streaming({url: b"x"})
 
         DownloadService(client).download_resource_files(
-            SESSION_BIDS, [SelectedFile(path="my dir/a#b.txt", size=1)], tmp_path
+            SESSION_BIDS, [SelectedFile(path="my dir/a#b?c.txt", size=1)], tmp_path
         )
 
         assert urls == [url]
-        assert (tmp_path / "my dir" / "a#b.txt").read_bytes() == b"x"
 
     def test_a_project_resource_downloads_from_the_project(self, tmp_path: Path) -> None:
         url = "/data/projects/P1/resources/TEMPLATEFLOW/files/tpl/a.nii.gz"
@@ -248,31 +449,63 @@ class TestDownloadResourceFiles:
 
         assert urls == [url]
 
-    @pytest.mark.parametrize(
-        "hostile",
-        ["../escape.txt", "a/../../escape.txt", "/etc/escape.txt", "a//b.txt", "C:/escape.txt"],
-        ids=["parent", "nested-parent", "absolute", "empty-segment", "drive"],
-    )
-    def test_a_path_that_would_leave_the_output_directory_fails_that_file_only(
+    def test_a_refused_file_is_reported_and_never_requested(self, tmp_path: Path) -> None:
+        client, urls = _client_streaming({f"{BASE}/ok.txt": b"ok"})
+        files = [
+            SelectedFile(path="a.txt", size=1, error="listed 2 times"),
+            SelectedFile(path="ok.txt", size=2),
+        ]
+
+        outcome = DownloadService(client).download_resource_files(SESSION_BIDS, files, tmp_path)
+
+        assert [(r.path, r.error) for r in outcome.results] == [
+            ("a.txt", "listed 2 times"),
+            ("ok.txt", None),
+        ]
+        assert urls == [f"{BASE}/ok.txt"]
+
+    @pytest.mark.parametrize("hostile", HOSTILE_PATHS, ids=HOSTILE_IDS)
+    def test_a_hostile_path_is_refused_at_download_time_too(
         self, tmp_path: Path, hostile: str
     ) -> None:
         out = tmp_path / "out"
         out.mkdir()
-        url = "/data/experiments/XNAT_E00001/resources/BIDS/files/ok.txt"
-        client, urls = _client_streaming({url: b"ok"})
+        client, urls = _client_streaming({f"{BASE}/ok.txt": b"ok"})
         files = [SelectedFile(path=hostile, size=1), SelectedFile(path="ok.txt", size=2)]
 
-        results = DownloadService(client).download_resource_files(SESSION_BIDS, files, out)
+        outcome = DownloadService(client).download_resource_files(SESSION_BIDS, files, out)
 
-        assert results[0].path == hostile
-        assert results[0].error
-        assert results[1].error is None
-        assert urls == [url]
+        assert outcome.results[0].error is not None
+        assert outcome.results[1].error is None
+        assert urls == [f"{BASE}/ok.txt"]
         assert sorted(p.name for p in tmp_path.rglob("*")) == ["ok.txt", "out"]
 
+    def test_a_matching_md5_is_accepted_case_insensitively(self, tmp_path: Path) -> None:
+        client, _ = _client_streaming({f"{BASE}/a.txt": b"abc"})
+
+        outcome = DownloadService(client).download_resource_files(
+            SESSION_BIDS,
+            [SelectedFile(path="a.txt", size=3, digest=_md5(b"abc").upper())],
+            tmp_path,
+        )
+
+        assert outcome.results[0].error is None
+        assert (tmp_path / "a.txt").read_bytes() == b"abc"
+
+    def test_an_md5_mismatch_fails_the_file_and_removes_it(self, tmp_path: Path) -> None:
+        client, _ = _client_streaming({f"{BASE}/a.txt": b"abc"})
+
+        outcome = DownloadService(client).download_resource_files(
+            SESSION_BIDS, [SelectedFile(path="a.txt", size=3, digest=_md5(b"xyz"))], tmp_path
+        )
+
+        error = outcome.results[0].error
+        assert error is not None and "MD5 mismatch" in error
+        assert outcome.results[0].bytes_written is None
+        assert not (tmp_path / "a.txt").exists()
+
     def test_a_failed_file_does_not_stop_the_rest(self, tmp_path: Path) -> None:
-        good = "/data/experiments/XNAT_E00001/resources/BIDS/files/b.txt"
-        client, _ = _client_streaming({good: b"b"})
+        client, _ = _client_streaming({f"{BASE}/b.txt": b"b"})
         inner = client.stream.side_effect
 
         def stream(method: str, url: str, **kwargs: object) -> MagicMock:
@@ -283,27 +516,58 @@ class TestDownloadResourceFiles:
         client.stream.side_effect = stream
         files = [SelectedFile(path="a.txt", size=1), SelectedFile(path="b.txt", size=1)]
 
-        results = DownloadService(client).download_resource_files(SESSION_BIDS, files, tmp_path)
+        outcome = DownloadService(client).download_resource_files(SESSION_BIDS, files, tmp_path)
 
-        assert results[0].error is not None and "a.txt" in results[0].error
-        assert results[0].bytes_written is None
-        assert results[1].error is None
+        first, second = outcome.results
+        assert first.error is not None and "a.txt" in first.error
+        assert first.bytes_written is None and not first.not_attempted
+        assert second.error is None
+        assert outcome.stopped_by is None
         assert not (tmp_path / "a.txt").exists()
         assert (tmp_path / "b.txt").read_bytes() == b"b"
 
-    def test_an_expired_session_stops_the_download(self, tmp_path: Path) -> None:
-        client = MagicMock()
-        client.stream.side_effect = SessionExpiredError("https://xnat.example.org")
-        files = [SelectedFile(path="a.txt", size=1), SelectedFile(path="b.txt", size=1)]
+    @pytest.mark.parametrize(
+        "stop",
+        [
+            SessionExpiredError("https://xnat.example.org"),
+            PermissionDeniedError("forbidden"),
+            RetryExhaustedError("GET", 5),
+            ServerUnreachableError("https://xnat.example.org"),
+        ],
+        ids=["session-expired", "forbidden", "retries-exhausted", "unreachable"],
+    )
+    def test_a_run_wide_failure_stops_and_reports_the_rest_as_not_attempted(
+        self, tmp_path: Path, stop: Exception
+    ) -> None:
+        client, _ = _client_streaming({f"{BASE}/a.txt": b"a"})
+        inner = client.stream.side_effect
 
-        with pytest.raises(SessionExpiredError):
-            DownloadService(client).download_resource_files(SESSION_BIDS, files, tmp_path)
+        def stream(method: str, url: str, **kwargs: object) -> MagicMock:
+            if url.endswith("/b.txt"):
+                raise stop
+            return inner(method, url, **kwargs)
 
-        assert client.stream.call_count == 1
+        client.stream.side_effect = stream
+        files = [SelectedFile(path=p, size=1) for p in ("a.txt", "b.txt", "c.txt", "d.txt")]
+        done: list[str] = []
+
+        outcome = DownloadService(client).download_resource_files(
+            SESSION_BIDS, files, tmp_path, on_file_done=lambda r: done.append(r.path)
+        )
+
+        assert outcome.stopped_by is stop
+        assert [(r.path, r.error is None, r.not_attempted) for r in outcome.results] == [
+            ("a.txt", True, False),
+            ("b.txt", False, False),
+            ("c.txt", False, True),
+            ("d.txt", False, True),
+        ]
+        assert client.stream.call_count == 2
+        assert done == ["a.txt", "b.txt"]
+        assert (tmp_path / "a.txt").read_bytes() == b"a"
 
     def test_reports_each_finished_file(self, tmp_path: Path) -> None:
-        url = "/data/experiments/XNAT_E00001/resources/BIDS/files/a.txt"
-        client, _ = _client_streaming({url: b"a"})
+        client, _ = _client_streaming({f"{BASE}/a.txt": b"a"})
         seen: list[str] = []
 
         DownloadService(client).download_resource_files(

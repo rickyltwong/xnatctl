@@ -27,6 +27,7 @@ from xnatctl.core.output import (
     OutputFormat,
     create_progress,
     print_error,
+    print_json,
     print_output,
     print_success,
 )
@@ -47,7 +48,7 @@ from xnatctl.models.hierarchy import (
 )
 from xnatctl.models.progress import TransferItemResult, TransferSummary, transfer_status
 from xnatctl.services.admin import AdminService
-from xnatctl.services.downloads import DownloadService, stream_to_file
+from xnatctl.services.downloads import DownloadService, SelectedFile, stream_to_file
 from xnatctl.services.hierarchy import HierarchyService
 
 P = ParamSpec("P")
@@ -520,8 +521,9 @@ def _check_download_mode(f: Callable[P, R]) -> Callable[P, R]:
     metavar="GLOB",
     callback=_reject_empty_globs,
     help=(
-        "Download only files whose path in the resource, or file name, matches "
-        "this glob (repeatable)"
+        "Download only files whose whole path in the resource, or whole file name, "
+        "matches this glob (repeatable). '*' also matches '/' and dotfiles; "
+        "'anat/*' matches only a top-level anat/, '*/anat/*' one at any depth"
     ),
 )
 @click.option(
@@ -567,6 +569,9 @@ def resource_download(
     Without --include/--grep the whole resource is written as one ZIP to
     --output-file. With them, only the matching files are downloaded, each
     under its path in the resource below --out, so a BIDS layout is kept.
+    A file is checked against the server's MD5 when the listing has one. A
+    file whose path cannot be written safely below --out is refused, and
+    --dry-run shows it.
 
     \b
     Example:
@@ -676,10 +681,11 @@ def _download_selected_files(
 ) -> None:
     service = DownloadService(ctx.get_client())
     start = time.time()
+    json_summary = ctx.output_format == OutputFormat.JSON and not dry_run
 
-    def summary(items: list[TransferItemResult], *, files: int, byte_count: int) -> TransferSummary:
+    def emit_summary(items: list[TransferItemResult], *, files: int, byte_count: int) -> None:
         failed = sum(1 for item in items if item.status == "failed")
-        return TransferSummary(
+        TransferSummary(
             operation="download",
             session_id=session_id,
             project=project_id,
@@ -689,17 +695,20 @@ def _download_selected_files(
             duration_seconds=round(time.time() - start, 3),
             status=transfer_status(succeeded=files, failed=failed),
             items=items,
+        ).emit()
+
+    def emit_failed(error: str) -> None:
+        emit_summary(
+            [TransferItemResult(id=ref.resource_label, status="failed", error=error)],
+            files=0,
+            byte_count=0,
         )
 
     try:
-        files = service.find_resource_files(ref, globs=includes, patterns=greps)
+        files = service.find_resource_files(ref, globs=includes, patterns=greps, output_dir=out_dir)
     except Exception as exc:
-        if ctx.output_format == OutputFormat.JSON and not dry_run:
-            summary(
-                [TransferItemResult(id=ref.resource_label, status="failed", error=str(exc))],
-                files=0,
-                byte_count=0,
-            ).emit()
+        if json_summary:
+            emit_failed(str(exc))
         raise
 
     if not files:
@@ -708,41 +717,32 @@ def _download_selected_files(
             *(f"--grep {p.pattern!r}" for p in greps),
         ]
         message = f"No file in resource {ref.resource_label} matches {' or '.join(filters)}"
-        if ctx.output_format == OutputFormat.JSON and not dry_run:
-            summary(
-                [TransferItemResult(id=ref.resource_label, status="failed", error=message)],
-                files=0,
-                byte_count=0,
-            ).emit()
+        if json_summary:
+            emit_failed(message)
         print_error(message)
         raise SystemExit(1)
 
     if dry_run:
-        print_output(
-            [{"path": f.path, "size": f.size} for f in files],
-            format=ctx.output_format,
-            columns=["path", "size"],
-            column_labels={"path": "Path", "size": "Bytes"},
-            quiet=ctx.quiet,
-            id_field="path",
-        )
-        total_mb = sum(f.size or 0 for f in files) / (1024 * 1024)
-        click.echo(
-            f"[DRY-RUN] Would download {_files(len(files))} ({total_mb:.1f} MB) to {out_dir}",
-            err=True,
+        _print_selected_files_plan(
+            ctx,
+            ref=ref,
+            files=files,
+            out_dir=out_dir,
+            session_id=session_id,
+            project_id=project_id,
         )
         return
 
     with create_progress() as progress:
         task = progress.add_task(f"Downloading {ref.resource_label}...", total=len(files))
-        results = service.download_resource_files(
+        outcome = service.download_resource_files(
             ref, files, out_dir, on_file_done=lambda _result: progress.advance(task)
         )
 
-    failed = [r for r in results if r.error is not None]
-    succeeded = len(results) - len(failed)
-    if ctx.output_format == OutputFormat.JSON:
-        summary(
+    results = outcome.results
+    succeeded = sum(1 for r in results if r.error is None)
+    if json_summary:
+        emit_summary(
             [
                 TransferItemResult(
                     id=r.path, status="failed" if r.error else "success", error=r.error
@@ -751,16 +751,68 @@ def _download_selected_files(
             ],
             files=succeeded,
             byte_count=sum(r.bytes_written or 0 for r in results),
-        ).emit()
+        )
 
+    failed = [r for r in results if r.error is not None and not r.not_attempted]
     if failed:
         print_error(f"Failed to download {len(failed)} of {_files(len(results))}:")
         for r in failed:
             click.echo(f"  - {r.path}: {r.error}", err=True)
+    if outcome.stopped_by is not None:
+        not_attempted = sum(1 for r in results if r.not_attempted)
+        click.echo(
+            f"Stopped after {len(results) - not_attempted} of {_files(len(results))}; "
+            f"{not_attempted} not attempted.",
+            err=True,
+        )
+        raise outcome.stopped_by
+    if failed:
         raise SystemExit(1)
 
-    if ctx.output_format != OutputFormat.JSON:
+    if not json_summary:
         print_success(f"Downloaded {_files(succeeded)} to {out_dir}")
+
+
+def _print_selected_files_plan(
+    ctx: Context,
+    *,
+    ref: ResourceRef,
+    files: list[SelectedFile],
+    out_dir: Path,
+    session_id: str | None,
+    project_id: str | None,
+) -> None:
+    rows = [{"path": f.path, "size": f.size, "error": f.error} for f in files]
+    refused = sum(1 for f in files if f.error is not None)
+    if ctx.output_format == OutputFormat.JSON:
+        print_json(
+            {
+                "operation": "download",
+                "dry_run": True,
+                "session_id": session_id,
+                "project": project_id,
+                "resource": ref.resource_label,
+                "output_dir": str(out_dir),
+                "files": rows,
+            }
+        )
+    else:
+        print_output(
+            rows,
+            format=ctx.output_format,
+            columns=["path", "size", "error"] if refused else ["path", "size"],
+            column_labels={"path": "Path", "size": "Bytes", "error": "Refused"},
+            quiet=ctx.quiet,
+            id_field="path",
+        )
+    total_mb = sum(f.size or 0 for f in files if f.error is None) / (1024 * 1024)
+    click.echo(
+        f"[DRY-RUN] Would download {_files(len(files) - refused)} ({total_mb:.1f} MB) to {out_dir}",
+        err=True,
+    )
+    if refused:
+        click.echo(f"{refused} of {_files(len(files))} would be refused.", err=True)
+        raise SystemExit(1)
 
 
 def _files(count: int) -> str:
