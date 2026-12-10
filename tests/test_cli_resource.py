@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -810,3 +811,649 @@ class TestResourceScopeLevels:
 
         assert result.exit_code != 0
         assert "--subject requires --project" in result.output
+
+
+_BIDS_FILES = "/data/experiments/XNAT_E00001/resources/BIDS/files"
+
+
+def _bids_listing(client: MagicMock, rels: dict[str, bytes]) -> list[str]:
+    """List ``rels`` as the BIDS resource's files and serve each one's bytes.
+
+    Returns the list that records every streamed URL.
+    """
+    client.get_json.return_value = {
+        "ResultSet": {
+            "Result": [
+                {
+                    "Name": rel.rsplit("/", 1)[-1],
+                    "Size": str(len(body)),
+                    "URI": f"/data/experiments/XNAT_E00001/resources/99/files/{rel}",
+                }
+                for rel, body in rels.items()
+            ]
+        }
+    }
+    urls: list[str] = []
+
+    def stream(method: str, url: str, **kwargs: object) -> MagicMock:
+        urls.append(url)
+        body = rels[url.removeprefix(f"{_BIDS_FILES}/")]
+        resp = MagicMock()
+        resp.headers = {"content-length": str(len(body))}
+        resp.iter_bytes.return_value = iter([body])
+        cm = MagicMock()
+        cm.__enter__.return_value = resp
+        cm.__exit__.return_value = False
+        return cm
+
+    client.stream.side_effect = stream
+    return urls
+
+
+_NEUROMEL = {
+    "dataset_description.json": b"{}",
+    "sub-01/ses-01/anat/sub-01_ses-01_neuromel.json": b'{"a": 1}',
+    "sub-01/ses-01/anat/sub-01_ses-01_neuromel.nii.gz": b"NIFTI",
+    "sub-01/ses-01/anat/sub-01_ses-01_T1w.nii.gz": b"T1",
+}
+
+
+def _invoke(runner: CliRunner, client: MagicMock, args: list[str]):
+    with core_config_seam(_mock_config()):
+        with config_seam(_mock_config()):
+            with patch("xnatctl.cli.common.XNATClient", return_value=client):
+                return runner.invoke(cli, ["resource", "download", *args])
+
+
+class TestResourceDownloadSelectedFiles:
+    def test_include_downloads_only_the_matches_under_their_relative_paths(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        urls = _bids_listing(client, _NEUROMEL)
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*neuromel*", "--out", str(tmp_path / "bids")],
+        )
+
+        assert result.exit_code == 0, result.output
+        anat = tmp_path / "bids" / "sub-01" / "ses-01" / "anat"
+        assert (anat / "sub-01_ses-01_neuromel.json").read_bytes() == b'{"a": 1}'
+        assert (anat / "sub-01_ses-01_neuromel.nii.gz").read_bytes() == b"NIFTI"
+        assert sorted(p.name for p in (tmp_path / "bids").rglob("*") if p.is_file()) == [
+            "sub-01_ses-01_neuromel.json",
+            "sub-01_ses-01_neuromel.nii.gz",
+        ]
+        assert urls == [
+            f"{_BIDS_FILES}/sub-01/ses-01/anat/sub-01_ses-01_neuromel.json",
+            f"{_BIDS_FILES}/sub-01/ses-01/anat/sub-01_ses-01_neuromel.nii.gz",
+        ]
+        assert "Downloaded 2 files" in result.output
+
+    def test_include_is_repeatable(self, runner: CliRunner, tmp_path: Path) -> None:
+        client = _mock_client()
+        urls = _bids_listing(client, _NEUROMEL)
+
+        result = _invoke(
+            runner,
+            client,
+            [
+                "XNAT_E00001",
+                "BIDS",
+                "--include",
+                "*_T1w.nii.gz",
+                "--include",
+                "dataset_description.json",
+                "--out",
+                str(tmp_path),
+            ],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert urls == [
+            f"{_BIDS_FILES}/dataset_description.json",
+            f"{_BIDS_FILES}/sub-01/ses-01/anat/sub-01_ses-01_T1w.nii.gz",
+        ]
+
+    def test_grep_selects_by_regex(self, runner: CliRunner, tmp_path: Path) -> None:
+        client = _mock_client()
+        urls = _bids_listing(client, _NEUROMEL)
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--grep", r"neuromel\.json$|T1w", "--out", str(tmp_path)],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert urls == [
+            f"{_BIDS_FILES}/sub-01/ses-01/anat/sub-01_ses-01_T1w.nii.gz",
+            f"{_BIDS_FILES}/sub-01/ses-01/anat/sub-01_ses-01_neuromel.json",
+        ]
+
+    def test_out_defaults_to_the_current_directory(
+        self, runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _mock_client()
+        _bids_listing(client, _NEUROMEL)
+        monkeypatch.chdir(tmp_path)
+
+        result = _invoke(runner, client, ["XNAT_E00001", "BIDS", "--include", "dataset_*"])
+
+        assert result.exit_code == 0, result.output
+        assert (tmp_path / "dataset_description.json").read_bytes() == b"{}"
+
+    def test_dry_run_lists_the_matches_and_downloads_nothing(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        urls = _bids_listing(client, _NEUROMEL)
+
+        result = _invoke(
+            runner,
+            client,
+            [
+                "XNAT_E00001",
+                "BIDS",
+                "--include",
+                "*neuromel*",
+                "--out",
+                str(tmp_path / "dry"),
+                "--dry-run",
+                "-o",
+                "json",
+            ],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {
+            "operation": "download",
+            "dry_run": True,
+            "session_id": "XNAT_E00001",
+            "project": None,
+            "resource": "BIDS",
+            "output_dir": str(tmp_path / "dry"),
+            "files": [
+                {
+                    "path": "sub-01/ses-01/anat/sub-01_ses-01_neuromel.json",
+                    "size": 8,
+                    "error": None,
+                },
+                {
+                    "path": "sub-01/ses-01/anat/sub-01_ses-01_neuromel.nii.gz",
+                    "size": 5,
+                    "error": None,
+                },
+            ],
+        }
+        assert "Would download 2 files" in result.stderr
+        assert urls == []
+        assert not (tmp_path / "dry").exists()
+
+    def test_dry_run_table_names_each_file_with_its_size(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        _bids_listing(client, _NEUROMEL)
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*_T1w*", "--out", str(tmp_path), "--dry-run"],
+        )
+
+        assert result.exit_code == 0, result.output
+        name = "sub-01/ses-01/anat/sub-01_ses-01_T1w.nii.gz"
+        row = next(line for line in result.stdout.splitlines() if name in line)
+        assert re.search(r"\b2\b", row.split(name, 1)[1]), result.stdout
+        assert "Would download 1 file (" in result.stderr
+
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["download", "dry-run"])
+    def test_no_match_is_an_error_that_names_the_filter(
+        self, runner: CliRunner, tmp_path: Path, dry_run: bool
+    ) -> None:
+        client = _mock_client()
+        urls = _bids_listing(client, _NEUROMEL)
+
+        result = _invoke(
+            runner,
+            client,
+            [
+                "XNAT_E00001",
+                "BIDS",
+                "--include",
+                "*.tsv",
+                "--out",
+                str(tmp_path / "o"),
+                *(["--dry-run"] if dry_run else []),
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "No file in resource BIDS matches" in result.output
+        assert "*.tsv" in result.output
+        assert urls == []
+        assert not (tmp_path / "o").exists()
+
+    def test_a_failed_file_is_reported_and_exits_nonzero(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        _bids_listing(client, {"../escape.txt": b"x", "ok.txt": b"ok"})
+
+        result = _invoke(
+            runner, client, ["XNAT_E00001", "BIDS", "--include", "*.txt", "--out", str(tmp_path)]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "../escape.txt" in result.output
+        assert (tmp_path / "ok.txt").read_bytes() == b"ok"
+        assert not (tmp_path.parent / "escape.txt").exists()
+
+    def test_json_summary_lists_every_file(self, runner: CliRunner, tmp_path: Path) -> None:
+        from xnatctl.models.progress import TransferSummary
+
+        client = _mock_client()
+        _bids_listing(client, _NEUROMEL)
+
+        result = _invoke(
+            runner,
+            client,
+            [
+                "XNAT_E00001",
+                "BIDS",
+                "--include",
+                "*neuromel*",
+                "--out",
+                str(tmp_path),
+                "-o",
+                "json",
+            ],
+        )
+
+        assert result.exit_code == 0, result.output
+        summary = TransferSummary.model_validate(json.loads(result.stdout))
+        assert summary.status == "success"
+        assert summary.files == 2
+        assert summary.bytes == 13
+        assert summary.output_dir == str(tmp_path)
+        assert [i.id for i in summary.items] == [
+            "sub-01/ses-01/anat/sub-01_ses-01_neuromel.json",
+            "sub-01/ses-01/anat/sub-01_ses-01_neuromel.nii.gz",
+        ]
+
+    def test_json_summary_of_a_partial_download(self, runner: CliRunner, tmp_path: Path) -> None:
+        from xnatctl.models.progress import TransferSummary
+
+        client = _mock_client()
+        _bids_listing(client, {"../escape.txt": b"x", "ok.txt": b"ok"})
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*.txt", "--out", str(tmp_path), "-o", "json"],
+        )
+
+        assert result.exit_code == 1, result.output
+        summary = TransferSummary.model_validate(json.loads(result.stdout))
+        assert summary.status == "partial"
+        assert summary.files == 1
+        assert [(i.id, i.status) for i in summary.items] == [
+            ("../escape.txt", "failed"),
+            ("ok.txt", "success"),
+        ]
+
+    @pytest.mark.parametrize(
+        "args,expected_listing",
+        [
+            (
+                ["XNAT_E00001", "DICOM", "--scan", "3"],
+                "/data/experiments/XNAT_E00001/scans/3/resources/DICOM/files",
+            ),
+            (
+                ["-P", "MYPROJ", "TEMPLATEFLOW"],
+                "/data/projects/MYPROJ/resources/TEMPLATEFLOW/files",
+            ),
+            (
+                ["-P", "MYPROJ", "-S", "SUB01", "QC"],
+                "/data/projects/MYPROJ/subjects/SUB01/resources/QC/files",
+            ),
+        ],
+        ids=["scan", "project", "subject"],
+    )
+    def test_selection_works_at_every_scope(
+        self, runner: CliRunner, tmp_path: Path, args: list[str], expected_listing: str
+    ) -> None:
+        client = _mock_client()
+        client.get_json.return_value = {"ResultSet": {"Result": []}}
+
+        result = _invoke(
+            runner, client, [*args, "--include", "*", "--out", str(tmp_path), "--dry-run"]
+        )
+
+        assert result.exit_code == 1, result.output
+        client.get_json.assert_called_once_with(expected_listing)
+
+    @pytest.mark.parametrize(
+        "args,expected",
+        [
+            (
+                ["--include", "*.json", "-f", "out.zip"],
+                "--output-file downloads the whole resource",
+            ),
+            (["--out", "dir"], "--out and --dry-run need --include or --grep"),
+            (["--dry-run", "-f", "out.zip"], "--out and --dry-run need --include or --grep"),
+            (["--grep", "("], "Invalid regex"),
+            (["--include", ""], "cannot be empty"),
+            (["--grep", ""], "cannot be empty"),
+        ],
+        ids=[
+            "output-file-with-filter",
+            "out-without-filter",
+            "dry-run-without-filter",
+            "bad-regex",
+            "empty-include",
+            "empty-grep",
+        ],
+    )
+    def test_conflicting_or_bad_options_fail_before_login(
+        self, runner: CliRunner, args: list[str], expected: str
+    ) -> None:
+        with patch("xnatctl.cli.common.XNATClient") as client_cls:
+            result = runner.invoke(cli, ["resource", "download", "XNAT_E00001", "BIDS", *args])
+
+        assert result.exit_code == 2, result.output
+        assert expected in result.output
+        client_cls.assert_not_called()
+
+    def test_without_a_filter_the_whole_resource_is_still_one_zip(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        capture: dict = {}
+        _wire_stream(client, capture)
+
+        result = _invoke(runner, client, ["XNAT_E00001", "BIDS", "-f", str(tmp_path / "b.zip")])
+
+        assert result.exit_code == 0, result.output
+        assert capture["url"] == _BIDS_FILES
+        assert client.stream.call_args.kwargs["params"] == {"format": "zip"}
+        client.get_json.assert_not_called()
+
+
+class TestResourceDownloadSelectedFilesFailures:
+    def test_grep_can_select_by_directory(self, runner: CliRunner, tmp_path: Path) -> None:
+        client = _mock_client()
+        urls = _bids_listing(
+            client, {**_NEUROMEL, "sub-01/ses-01/func/sub-01_ses-01_bold.nii.gz": b"B"}
+        )
+
+        result = _invoke(
+            runner, client, ["XNAT_E00001", "BIDS", "--grep", "/func/", "--out", str(tmp_path)]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert urls == [f"{_BIDS_FILES}/sub-01/ses-01/func/sub-01_ses-01_bold.nii.gz"]
+
+    def test_a_directory_glob_is_anchored_at_the_resource_root(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        _bids_listing(client, _NEUROMEL)
+
+        anchored = _invoke(
+            runner, client, ["XNAT_E00001", "BIDS", "--include", "anat/*", "--dry-run"]
+        )
+        anywhere = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*/anat/*", "--dry-run", "-o", "json"],
+        )
+
+        assert anchored.exit_code == 1, anchored.output
+        assert anywhere.exit_code == 0, anywhere.output
+        assert len(json.loads(anywhere.stdout)["files"]) == 3
+
+    def test_dry_run_flags_a_file_that_would_be_refused_and_exits_nonzero(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        urls = _bids_listing(client, {"../escape.txt": b"x", "ok.txt": b"ok"})
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*.txt", "--out", str(tmp_path), "--dry-run"],
+        )
+
+        assert result.exit_code == 1, result.output
+        row = next(line for line in result.stdout.splitlines() if "../escape.txt" in line)
+        assert "the server's path" in row
+        assert "1 of 2 files would be refused" in result.stderr
+        assert urls == []
+
+    def test_no_match_with_json_prints_a_failed_summary(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        from xnatctl.models.progress import TransferSummary
+
+        client = _mock_client()
+        _bids_listing(client, _NEUROMEL)
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*.tsv", "--out", str(tmp_path), "-o", "json"],
+        )
+
+        assert result.exit_code == 1, result.output
+        summary = TransferSummary.model_validate(json.loads(result.stdout))
+        assert summary.status == "failed"
+        assert summary.files == 0
+        assert summary.items[0].error is not None and "*.tsv" in summary.items[0].error
+
+    @pytest.mark.parametrize(
+        "listing",
+        [
+            {"side_effect": ServerError(500, "boom", "https://xnat.example.org")},
+            {"return_value": {"unexpected": True}},
+        ],
+        ids=["server-error", "malformed"],
+    )
+    def test_a_failed_listing_with_json_prints_a_failed_summary(
+        self, runner: CliRunner, tmp_path: Path, listing: dict
+    ) -> None:
+        from xnatctl.models.progress import TransferSummary
+
+        client = _mock_client()
+        for attr, value in listing.items():
+            setattr(client.get_json, attr, value)
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*", "--out", str(tmp_path), "-o", "json"],
+        )
+
+        assert result.exit_code not in (0, 2), result.output
+        summary = TransferSummary.model_validate(json.loads(result.stdout))
+        assert summary.status == "failed"
+        assert [i.id for i in summary.items] == ["BIDS"]
+        client.stream.assert_not_called()
+
+    def test_a_malformed_listing_is_an_error_not_a_no_match(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        client.get_json.return_value = {"unexpected": True}
+
+        result = _invoke(
+            runner, client, ["XNAT_E00001", "BIDS", "--include", "*", "--out", str(tmp_path)]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "no 'ResultSet' field" in " ".join(result.output.split())
+        assert "No file in resource" not in result.output
+
+    def test_quiet_dry_run_lists_only_the_paths_that_would_download(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        _bids_listing(client, {"../escape.txt": b"x", "ok.txt": b"ok", "z.txt": b"z"})
+
+        result = _invoke(
+            runner,
+            client,
+            [
+                "XNAT_E00001",
+                "BIDS",
+                "--include",
+                "*.txt",
+                "--out",
+                str(tmp_path),
+                "--dry-run",
+                "-q",
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert result.stdout.splitlines() == ["ok.txt", "z.txt"]
+
+    def test_an_md5_difference_keeps_the_file_and_exits_nonzero(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        import hashlib
+
+        client = _mock_client()
+        _bids_listing(client, {"a.txt": b"abc"})
+        rows = client.get_json.return_value["ResultSet"]["Result"]
+        rows[0]["digest"] = hashlib.md5(b"other").hexdigest()
+
+        result = _invoke(
+            runner, client, ["XNAT_E00001", "BIDS", "--include", "*", "--out", str(tmp_path)]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "MD5 differs from the catalog" in result.output
+        assert "the file is kept" in result.output
+        assert (tmp_path / "a.txt").read_bytes() == b"abc"
+
+    def test_json_counts_a_file_kept_after_an_md5_difference_in_neither_files_nor_bytes(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        import hashlib
+
+        from xnatctl.models.progress import TransferSummary
+
+        client = _mock_client()
+        _bids_listing(client, {"a.txt": b"abc", "b.txt": b"bb"})
+        rows = client.get_json.return_value["ResultSet"]["Result"]
+        rows[0]["digest"] = hashlib.md5(b"other").hexdigest()
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*", "--out", str(tmp_path), "-o", "json"],
+        )
+
+        assert result.exit_code == 1, result.output
+        summary = TransferSummary.model_validate(json.loads(result.stdout))
+        assert (summary.status, summary.files, summary.bytes) == ("partial", 1, 2)
+        assert [(i.id, i.status) for i in summary.items] == [
+            ("a.txt", "failed"),
+            ("b.txt", "success"),
+        ]
+        assert (tmp_path / "a.txt").read_bytes() == b"abc"
+
+    def test_dry_run_table_escapes_a_path_with_control_characters(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        _bids_listing(client, {"a\nb.txt": b"x", "c\x1b[2Jd.txt": b"y", "ok.txt": b"ok"})
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*", "--out", str(tmp_path), "--dry-run"],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "'a\\nb.txt'" in result.stdout
+        assert "'c\\x1b[2Jd.txt'" in result.stdout
+        assert "c\x1b[2Jd" not in result.output
+        assert "2 of 3 files would be refused" in result.stderr
+
+    def test_failure_list_escapes_a_path_with_control_characters(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        urls = _bids_listing(client, {"a\nb.txt": b"x", "c\x1b[2Jd.txt": b"y", "ok.txt": b"ok"})
+
+        result = _invoke(
+            runner, client, ["XNAT_E00001", "BIDS", "--include", "*", "--out", str(tmp_path)]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "  - 'a\\nb.txt': the server's path contains a control character" in result.stderr
+        assert "  - 'c\\x1b[2Jd.txt': the server's path contains a control character" in (
+            result.stderr
+        )
+        assert "c\x1b[2Jd" not in result.output
+        assert urls == [f"{_BIDS_FILES}/ok.txt"]
+
+    def _expire_on(self, client: MagicMock, failing: str) -> None:
+        from xnatctl.core.exceptions import SessionExpiredError
+
+        inner = client.stream.side_effect
+
+        def stream(method: str, url: str, **kwargs: object) -> MagicMock:
+            if url.endswith(failing):
+                raise SessionExpiredError("https://xnat.example.org")
+            return inner(method, url, **kwargs)
+
+        client.stream.side_effect = stream
+
+    def test_an_expired_session_mid_run_reports_every_file_in_json(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        from xnatctl.models.progress import TransferSummary
+
+        client = _mock_client()
+        _bids_listing(client, {"a.txt": b"a", "b.txt": b"b", "c.txt": b"c"})
+        self._expire_on(client, "/b.txt")
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*.txt", "--out", str(tmp_path), "-o", "json"],
+        )
+
+        assert result.exit_code == 3, result.output
+        summary = TransferSummary.model_validate(json.loads(result.stdout))
+        assert summary.status == "partial"
+        assert summary.files == 1
+        assert [(i.id, i.status) for i in summary.items] == [
+            ("a.txt", "success"),
+            ("b.txt", "failed"),
+            ("c.txt", "failed"),
+        ]
+        assert summary.items[2].error is not None and "not attempted" in summary.items[2].error
+        assert (tmp_path / "a.txt").read_bytes() == b"a"
+
+    def test_an_expired_session_mid_run_says_what_was_not_attempted(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        _bids_listing(client, {"a.txt": b"a", "b.txt": b"b", "c.txt": b"c"})
+        self._expire_on(client, "/b.txt")
+
+        result = _invoke(
+            runner, client, ["XNAT_E00001", "BIDS", "--include", "*.txt", "--out", str(tmp_path)]
+        )
+
+        assert result.exit_code == 3, result.output
+        assert "Stopped after 2 of 3 files; 1 not attempted" in result.stderr
+        assert "Session expired" in result.output
+        assert "Traceback" not in result.output

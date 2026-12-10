@@ -676,7 +676,7 @@ subjects, sessions, or scans. Resources are labeled containers (e.g.,
 - ``resource list`` -- List resources at project, subject, session, or scan level
 - ``resource show`` -- Display resource details and file listing
 - ``resource upload`` -- Upload a file or directory to a resource
-- ``resource download`` -- Download a resource as a ZIP archive
+- ``resource download`` -- Download a resource as a ZIP archive, or selected files from it
 - ``resource refresh`` -- Refresh a single resource catalog by archive URI
 
 The scope is chosen by what you pass: ``-P`` alone targets the project,
@@ -700,6 +700,25 @@ how shared templates or QC outputs are stored:
    $ xnatctl resource download XNAT_E00001 DICOM --output-file ./dicom.zip
    $ xnatctl resource download -P MYPROJ TEMPLATEFLOW --output-file ./tf.zip
    $ xnatctl resource download -P MYPROJ -S SUB001 QC --output-file ./qc.zip
+
+To download only some files of a resource, select them with ``--include GLOB``
+or ``--grep REGEX`` instead of passing ``--output-file``. Both repeat, and a
+file is downloaded when any of them matches. A glob must match the file's whole
+path in the resource or its whole file name; ``*`` also matches ``/`` and a
+leading dot, so ``anat/*`` matches only a top-level ``anat/`` and ``*/anat/*``
+one at any depth. A regex is searched in the path. Each match is written under
+its path in the resource below ``--out`` (default: the current directory), so a
+BIDS layout is kept, and is checked against the server's MD5 when the listing
+has one (a file that differs is kept and reported as failed). ``--dry-run``
+lists the matches and their sizes without downloading.
+If nothing matches, or a file is refused or fails, the command exits 1; see
+:doc:`downloading` for which paths are refused.
+
+.. code-block:: console
+
+   $ xnatctl resource download XNAT_E00001 BIDS --include '*neuromel*' --out ./bids
+   $ xnatctl resource download XNAT_E00001 BIDS --include '*_T1w.nii.gz' --include '*_T1w.json' --out ./bids
+   $ xnatctl resource download XNAT_E00001 BIDS --grep 'neuromel|T1w' --dry-run
 
 .. note::
 
