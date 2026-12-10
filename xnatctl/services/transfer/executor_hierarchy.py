@@ -11,8 +11,6 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import httpx
-
 from xnatctl.core.validation import quote_path_segment
 from xnatctl.core.validation import quote_prearchive_segment as _quote_path_segment
 from xnatctl.services.transfer.executor_base import _ExecutorAttrs
@@ -170,22 +168,12 @@ class _HierarchyMixin(_ExecutorAttrs):
             cleaned_xml[:2000],
         )
 
-        try:
-            self.dest.put(
-                dest_path,
-                data=cleaned_xml.encode("utf-8"),
-                headers={"Content-Type": "text/xml"},
-            )
-        except httpx.HTTPStatusError as e:
-            body = e.response.text[:500] if e.response else ""
-            logger.error(
-                "XML overlay PUT failed for %s -> %s: %s — response: %s",
-                source_experiment_id,
-                dest_path,
-                e,
-                body,
-            )
-            raise
+        # A refused PUT propagates; scan_pipeline_finalize logs it with the traceback.
+        self.dest.put(
+            dest_path,
+            data=cleaned_xml.encode("utf-8"),
+            headers={"Content-Type": "text/xml"},
+        )
 
         logger.info(
             "XML metadata overlay applied for %s -> %s/%s",
