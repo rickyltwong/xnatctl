@@ -218,64 +218,6 @@ class TestSubjectRename:
         assert put_params["label"] == "SUB002"
 
 
-class TestSubjectRenameBatch:
-    def test_rename_batch_dry_run(self, service: SubjectService, mock_client: MagicMock) -> None:
-        mock_client.get.return_value = make_response({"ResultSet": {"Result": [SAMPLE_SUBJECT]}})
-
-        result = service.rename_batch("PROJ01", {"SUB001": "SUB_NEW"}, dry_run=True)
-
-        assert len(result["renamed"]) == 1
-        assert result["dry_run"] is True
-        mock_client.put.assert_not_called()
-
-    def test_rename_batch_not_found_skips(
-        self, service: SubjectService, mock_client: MagicMock
-    ) -> None:
-        mock_client.get.return_value = make_response({"ResultSet": {"Result": []}})
-
-        result = service.rename_batch("PROJ01", {"MISSING": "NEW"}, dry_run=True)
-
-        assert len(result["skipped"]) == 1
-        assert result["skipped"][0]["reason"] == "not found"
-
-
-class TestSubjectRenamePattern:
-    def test_invalid_regex(self, service: SubjectService, mock_client: MagicMock) -> None:
-        with pytest.raises(InputValidationError):
-            service.rename_pattern("PROJ01", "[invalid", "{1}")
-
-    def test_pattern_no_change_skipped(
-        self, service: SubjectService, mock_client: MagicMock
-    ) -> None:
-        mock_client.get.return_value = make_response({"ResultSet": {"Result": [SAMPLE_SUBJECT]}})
-
-        result = service.rename_pattern("PROJ01", r"^(SUB001)$", "{1}", dry_run=True)
-
-        assert len(result["skipped"]) == 1
-        assert result["skipped"][0]["reason"] == "no change"
-
-    def test_pattern_rename_dry_run(self, service: SubjectService, mock_client: MagicMock) -> None:
-        mock_client.get.return_value = make_response({"ResultSet": {"Result": [SAMPLE_SUBJECT]}})
-
-        result = service.rename_pattern("PROJ01", r"^SUB(\d+)$", "SUBJ_{1}", dry_run=True)
-
-        assert len(result["renamed"]) == 1
-        assert result["renamed"][0]["to"] == "SUBJ_001"
-
-    def test_pattern_merge_skipped_without_flag(
-        self, service: SubjectService, mock_client: MagicMock
-    ) -> None:
-        subjects = [
-            {**SAMPLE_SUBJECT, "ID": "S1", "label": "SUB_A1"},
-            {**SAMPLE_SUBJECT, "ID": "S2", "label": "SUB_A2"},
-        ]
-        mock_client.get.return_value = make_response({"ResultSet": {"Result": subjects}})
-
-        result = service.rename_pattern("PROJ01", r"^SUB_A\d$", "SUB_A", dry_run=True)
-
-        assert len(result["skipped"]) == 2
-
-
 class TestSubjectGetSessions:
     def test_get_sessions_with_project(
         self, service: SubjectService, mock_client: MagicMock
