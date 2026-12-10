@@ -291,24 +291,39 @@ scope the command supports: a session, ``--scan``, ``-P`` and ``-P`` with
 Every path comes from the server's file listing, so some files are refused
 rather than written:
 
-- a path that is absolute, has a drive letter, a backslash, or an empty,
-  ``.`` or ``..`` segment, or that would land outside ``--out`` (through a
-  symlink inside it, for example). On Windows, a ``:`` in a name too.
-- a file the listing gives no usable URI for, so its path is unknown.
+- on every platform: a path that is absolute, has a backslash, an empty,
+  ``.`` or ``..`` segment, or a control character such as a newline, or that
+  would land outside ``--out`` (through a symlink inside it, or a symlink
+  loop, for example).
+- on Windows only, a name Windows cannot write as it is: one containing ``:``
+  (a drive letter or an alternate data stream) or any of ``< > " | ? *``, one
+  ending in a dot or space, or a reserved device name with or without an
+  extension (``CON``, ``PRN``, ``AUX``, ``NUL``, ``COM1``-``COM9``,
+  ``LPT1``-``LPT9``, so ``code/aux.py`` too).
+- every row the listing gives no usable URI for, whether or not it matches,
+  since its path is unknown. If no row has one, the listing itself is
+  reported as unusable.
 - paths listed more than once with different content, and paths that differ
   only in letter case, which would overwrite each other on Windows and macOS.
   Every file of such a set is refused.
 
-Dotfiles and other ordinary names, such as ``.bidsignore`` or ``code/aux.py``,
-are written as they are. ``--dry-run`` shows each refused file with the
-reason and exits 1. A real run downloads the other files, lists the refused
-and failed ones, and exits 1.
+Dotfiles and other ordinary names, such as ``.bidsignore`` or
+``code/convert.py``, are written as they are. ``--dry-run`` shows each refused
+file with the reason and exits 1; with ``-q`` it prints only the paths that
+would download. A real run downloads the other files, lists the refused and
+failed ones, and exits 1.
 
-When the listing has a file's MD5, the download is checked against it; a file
-that does not match is removed and reported as failed. A failure that would
-repeat for every file -- an expired or rejected login, a server that stays
-unreachable after the retries -- stops the run: the files not reached are
-reported as not attempted, and the exit code is that error's.
+When the listing has a file's MD5, the download is checked against it. A file
+that does not match is reported as failed, and the command exits 1, but the
+file is kept, as ``session download --verify`` keeps it: a stale catalog
+checksum must not make a file impossible to fetch. Nothing is ever removed.
+
+A failure that would repeat for every file stops the run: an expired or
+rejected login, a server that cannot be reached, a connection that times out,
+or retries that run out on HTTP 429, 502, 503 or 504. The files not reached
+are reported as not attempted, and the exit code is that error's. A file whose
+retries run out on HTTP 500, or that times out while streaming, fails on its
+own.
 
 
 JSON Output

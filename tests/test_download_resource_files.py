@@ -8,15 +8,19 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from xnatctl.core.exceptions import (
-    DownloadError,
+    NetworkError,
     PermissionDeniedError,
+    RequestTimeoutError,
     ResourceNotFoundError,
     RetryExhaustedError,
+    ServerError,
     ServerUnreachableError,
     SessionExpiredError,
+    XNATCtlError,
 )
 from xnatctl.models.hierarchy import ExperimentRef, ProjectRef, ResourceRef, ScanRef
 from xnatctl.services.downloads import (
@@ -204,11 +208,23 @@ class TestSelectResourceFiles:
         ],
         ids=["no-uri", "unparsable-uri", "uri-without-a-path"],
     )
-    def test_a_row_without_a_usable_uri_is_refused_not_flattened(self, row: dict) -> None:
-        files = select_resource_files([row], globs=["*.txt"], patterns=[])
+    def test_a_row_without_a_usable_uri_is_refused_whether_or_not_it_matches(
+        self, row: dict
+    ) -> None:
+        rows = [_row("deep/y.json"), row]
+
+        files = select_resource_files(rows, globs=["deep/*"], patterns=[])
+
+        assert [(f.path, f.error is not None) for f in files] == [
+            ("deep/y.json", False),
+            ("notes.txt", True),
+        ]
+        assert files[1].error is not None and "no usable URI" in files[1].error
+
+    def test_a_row_with_neither_name_nor_uri_is_refused_too(self) -> None:
+        files = select_resource_files([{"Size": 3}], globs=["nothing"], patterns=[])
 
         assert len(files) == 1
-        assert files[0].path == "notes.txt"
         assert files[0].error is not None and "no usable URI" in files[0].error
 
     def test_an_unparsable_size_is_reported_as_unknown(self) -> None:
@@ -246,6 +262,52 @@ def _client_streaming(bodies: dict[str, bytes]) -> tuple[MagicMock, list[str]]:
     return client, urls
 
 
+def _caused_by(exc: XNATCtlError, cause: Exception) -> XNATCtlError:
+    exc.__cause__ = cause
+    return exc
+
+
+def _exhausted_on(last_error: Exception) -> RetryExhaustedError:
+    return RetryExhaustedError("request", 4, last_error)
+
+
+URL = "https://xnat.example.org"
+_STOPS = [
+    SessionExpiredError(URL),
+    PermissionDeniedError("forbidden"),
+    ServerUnreachableError(URL),
+    _caused_by(RequestTimeoutError(URL, 10), httpx.ConnectTimeout("connect")),
+    _exhausted_on(ServerUnreachableError(URL)),
+    *(_exhausted_on(ServerError(code, "GET", "/x")) for code in (429, 502, 503, 504)),
+]
+_STOP_IDS = [
+    "session-expired",
+    "forbidden",
+    "unreachable",
+    "connect-timeout",
+    "retries-exhausted-unreachable",
+    "retries-exhausted-429",
+    "retries-exhausted-502",
+    "retries-exhausted-503",
+    "retries-exhausted-504",
+]
+_PER_FILE = [
+    ResourceNotFoundError("file", "a.txt"),
+    _exhausted_on(ServerError(500, "GET", "/x")),
+    _exhausted_on(NetworkError(URL, "Timeout after 300s")),
+    _caused_by(
+        RequestTimeoutError(URL, 300, "GET /x timed out while streaming the body"),
+        httpx.ReadTimeout("read"),
+    ),
+]
+_PER_FILE_IDS = [
+    "not-found",
+    "retries-exhausted-500",
+    "retries-exhausted-network",
+    "read-timeout-mid-body",
+]
+
+
 SESSION_BIDS = ResourceRef(parent=ExperimentRef(experiment="XNAT_E00001"), resource_label="BIDS")
 
 HOSTILE_PATHS = [
@@ -254,9 +316,10 @@ HOSTILE_PATHS = [
     "/etc/escape.txt",
     "a//b.txt",
     "./a.txt",
-    "C:/escape.txt",
     "a\\..\\escape.txt",
     "a\x00b.txt",
+    "a\nb.txt",
+    "a\x1fb.txt",
 ]
 HOSTILE_IDS = [
     "parent",
@@ -264,17 +327,36 @@ HOSTILE_IDS = [
     "absolute",
     "empty-segment",
     "dot-segment",
-    "drive",
     "backslash",
     "nul",
+    "newline",
+    "control",
 ]
 ORDINARY_PATHS = [
     ".bidsignore",
     ".heudiconv/01/info/dicominfo.tsv",
-    "code/aux.py",
+    "code/convert.py",
     "derivatives/sub-01/mask.nii.gz",
 ]
 WINDOWS_ONLY_REFUSED = "logs/run_2026-01-01T12:00:00.log"
+WINDOWS_ONLY_PATHS = [
+    "C:/escape.txt",
+    "a:b.txt",
+    WINDOWS_ONLY_REFUSED,
+    "a?b.txt",
+    "a*b.txt",
+    "a<b.txt",
+    "a>b.txt",
+    'a"b.txt',
+    "a|b.txt",
+    "notes.",
+    "dir /x.txt",
+    "code/aux.py",
+    "CON",
+    "logs/nul.txt",
+    "com1.log",
+    "LPT9",
+]
 
 
 class TestFindResourceFiles:
@@ -309,8 +391,8 @@ class TestFindResourceFiles:
 
     @pytest.mark.parametrize(
         "payload",
-        [{}, {"ResultSet": {}}, {"ResultSet": {"Result": "none"}}, {"error": "x"}, "text"],
-        ids=["empty-object", "no-result", "result-not-a-list", "other-object", "string"],
+        [{}, {"ResultSet": {"Result": "none"}}, {"error": "x"}, "text", [1]],
+        ids=["empty-object", "result-not-a-list", "other-object", "string", "list-of-non-rows"],
     )
     def test_a_listing_that_is_not_a_result_set_is_an_error(
         self, tmp_path: Path, payload: object
@@ -318,9 +400,30 @@ class TestFindResourceFiles:
         client = MagicMock()
         client.get_json.return_value = payload
 
-        with pytest.raises(DownloadError, match="not a ResultSet"):
+        with pytest.raises(XNATCtlError, match="Unexpected response while listing"):
             DownloadService(client).find_resource_files(
                 SESSION_BIDS, globs=["*"], patterns=[], output_dir=tmp_path
+            )
+
+    def test_a_result_set_without_rows_is_an_empty_listing(self, tmp_path: Path) -> None:
+        client = MagicMock()
+        client.get_json.return_value = {"ResultSet": {}}
+
+        files = DownloadService(client).find_resource_files(
+            SESSION_BIDS, globs=["*"], patterns=[], output_dir=tmp_path
+        )
+
+        assert files == []
+
+    def test_a_listing_where_no_row_has_a_usable_uri_is_an_error(self, tmp_path: Path) -> None:
+        client = MagicMock()
+        client.get_json.return_value = {
+            "ResultSet": {"Result": [{"Name": "a.txt"}, {"Name": "b.txt", "URI": "/x"}]}
+        }
+
+        with pytest.raises(XNATCtlError, match="none of its 2 rows has a usable URI"):
+            DownloadService(client).find_resource_files(
+                SESSION_BIDS, globs=["nothing"], patterns=[], output_dir=tmp_path
             )
 
     @pytest.mark.parametrize("hostile", HOSTILE_PATHS, ids=HOSTILE_IDS)
@@ -369,9 +472,12 @@ class TestFindResourceFiles:
 
         assert files == [SelectedFile(path=ordinary, size=10)]
 
-    def test_a_colon_is_flagged_only_on_windows(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("path", WINDOWS_ONLY_PATHS)
+    def test_a_name_windows_cannot_write_is_flagged_only_on_windows(
+        self, tmp_path: Path, path: str
+    ) -> None:
         client = MagicMock()
-        client.get_json.return_value = {"ResultSet": {"Result": [_row(WINDOWS_ONLY_REFUSED)]}}
+        client.get_json.return_value = {"ResultSet": {"Result": [_row(path)]}}
 
         files = DownloadService(client).find_resource_files(
             SESSION_BIDS, globs=["*"], patterns=[], output_dir=tmp_path
@@ -381,6 +487,30 @@ class TestFindResourceFiles:
             assert files[0].error is not None and "Windows" in files[0].error
         else:
             assert files[0].error is None
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_a_symlink_loop_inside_the_output_directory_fails_only_that_file(
+        self, tmp_path: Path
+    ) -> None:
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "loop").symlink_to(out / "loop")
+        client = MagicMock()
+        client.get_json.return_value = {
+            "ResultSet": {"Result": [_row("loop/x.txt"), _row("ok.txt")]}
+        }
+        service = DownloadService(client)
+
+        files = service.find_resource_files(SESSION_BIDS, globs=["*"], patterns=[], output_dir=out)
+        client.stream.side_effect = _client_streaming({f"{BASE}/ok.txt": b"ok"})[
+            0
+        ].stream.side_effect
+        outcome = service.download_resource_files(SESSION_BIDS, files, out)
+
+        assert [(r.path, r.error is None) for r in outcome.results] == [
+            ("loop/x.txt", False),
+            ("ok.txt", True),
+        ]
 
 
 class TestDownloadResourceFiles:
@@ -415,7 +545,7 @@ class TestDownloadResourceFiles:
         assert outcome.results[0].error is None
         assert tmp_path.joinpath(*ordinary.split("/")).read_bytes() == b"x"
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="':' is refused on Windows")
+    @pytest.mark.skipif(sys.platform == "win32", reason="refused on Windows")
     def test_a_colon_in_a_name_downloads_on_posix(self, tmp_path: Path) -> None:
         url = f"{BASE}/logs/run_2026-01-01T12%3A00%3A00.log"
         client, urls = _client_streaming({url: b"log"})
@@ -427,6 +557,20 @@ class TestDownloadResourceFiles:
         assert outcome.results[0].error is None
         assert urls == [url]
         assert (tmp_path / "logs" / "run_2026-01-01T12:00:00.log").read_bytes() == b"log"
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only refusals")
+    @pytest.mark.parametrize("path", WINDOWS_ONLY_PATHS)
+    def test_a_name_windows_cannot_write_is_never_requested_on_windows(
+        self, tmp_path: Path, path: str
+    ) -> None:
+        client, urls = _client_streaming({})
+
+        outcome = DownloadService(client).download_resource_files(
+            SESSION_BIDS, [SelectedFile(path=path, size=1)], tmp_path
+        )
+
+        assert outcome.results[0].error is not None
+        assert urls == []
 
     def test_each_path_segment_is_url_quoted(self, tmp_path: Path) -> None:
         url = f"{BASE}/my%20dir/a%23b%3Fc.txt"
@@ -492,25 +636,31 @@ class TestDownloadResourceFiles:
         assert outcome.results[0].error is None
         assert (tmp_path / "a.txt").read_bytes() == b"abc"
 
-    def test_an_md5_mismatch_fails_the_file_and_removes_it(self, tmp_path: Path) -> None:
+    def test_an_md5_mismatch_fails_the_file_and_keeps_it(self, tmp_path: Path) -> None:
+        (tmp_path / "a.txt").write_bytes(b"copy from an earlier run")
         client, _ = _client_streaming({f"{BASE}/a.txt": b"abc"})
 
         outcome = DownloadService(client).download_resource_files(
             SESSION_BIDS, [SelectedFile(path="a.txt", size=3, digest=_md5(b"xyz"))], tmp_path
         )
 
-        error = outcome.results[0].error
-        assert error is not None and "MD5 mismatch" in error
-        assert outcome.results[0].bytes_written is None
-        assert not (tmp_path / "a.txt").exists()
+        result = outcome.results[0]
+        assert result.error == (
+            f"MD5 differs from the catalog (expected {_md5(b'xyz')}, got {_md5(b'abc')}); "
+            "the file is kept"
+        )
+        assert result.bytes_written == 3
+        assert outcome.stopped_by is None
+        assert (tmp_path / "a.txt").read_bytes() == b"abc"
 
-    def test_a_failed_file_does_not_stop_the_rest(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("failure", _PER_FILE, ids=_PER_FILE_IDS)
+    def test_a_failed_file_does_not_stop_the_rest(self, tmp_path: Path, failure: Exception) -> None:
         client, _ = _client_streaming({f"{BASE}/b.txt": b"b"})
         inner = client.stream.side_effect
 
         def stream(method: str, url: str, **kwargs: object) -> MagicMock:
             if url.endswith("/a.txt"):
-                raise ResourceNotFoundError("file", "a.txt")
+                raise failure
             return inner(method, url, **kwargs)
 
         client.stream.side_effect = stream
@@ -519,23 +669,14 @@ class TestDownloadResourceFiles:
         outcome = DownloadService(client).download_resource_files(SESSION_BIDS, files, tmp_path)
 
         first, second = outcome.results
-        assert first.error is not None and "a.txt" in first.error
+        assert first.error == str(failure)
         assert first.bytes_written is None and not first.not_attempted
         assert second.error is None
         assert outcome.stopped_by is None
         assert not (tmp_path / "a.txt").exists()
         assert (tmp_path / "b.txt").read_bytes() == b"b"
 
-    @pytest.mark.parametrize(
-        "stop",
-        [
-            SessionExpiredError("https://xnat.example.org"),
-            PermissionDeniedError("forbidden"),
-            RetryExhaustedError("GET", 5),
-            ServerUnreachableError("https://xnat.example.org"),
-        ],
-        ids=["session-expired", "forbidden", "retries-exhausted", "unreachable"],
-    )
+    @pytest.mark.parametrize("stop", _STOPS, ids=_STOP_IDS)
     def test_a_run_wide_failure_stops_and_reports_the_rest_as_not_attempted(
         self, tmp_path: Path, stop: Exception
     ) -> None:

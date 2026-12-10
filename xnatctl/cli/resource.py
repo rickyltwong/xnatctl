@@ -569,9 +569,9 @@ def resource_download(
     Without --include/--grep the whole resource is written as one ZIP to
     --output-file. With them, only the matching files are downloaded, each
     under its path in the resource below --out, so a BIDS layout is kept.
-    A file is checked against the server's MD5 when the listing has one. A
-    file whose path cannot be written safely below --out is refused, and
-    --dry-run shows it.
+    A file is checked against the server's MD5 when the listing has one; a
+    file that differs is kept and reported as failed. A file whose path
+    cannot be written safely below --out is refused, and --dry-run shows it.
 
     \b
     Example:
@@ -796,14 +796,15 @@ def _print_selected_files_plan(
                 "files": rows,
             }
         )
+    elif ctx.quiet:
+        # Quiet output feeds scripts: only the paths a real run would fetch.
+        print_output([row for row in rows if row["error"] is None], quiet=True, id_field="path")
     else:
         print_output(
             rows,
             format=ctx.output_format,
             columns=["path", "size", "error"] if refused else ["path", "size"],
             column_labels={"path": "Path", "size": "Bytes", "error": "Refused"},
-            quiet=ctx.quiet,
-            id_field="path",
         )
     total_mb = sum(f.size or 0 for f in files if f.error is None) / (1024 * 1024)
     click.echo(

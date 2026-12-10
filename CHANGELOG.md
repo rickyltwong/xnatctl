@@ -13,11 +13,14 @@ All notable changes to this project will be documented in this file.
   `--grep REGEX` searches the path. Both repeat. The matches are written
   under their paths in the resource below `--out DIR` (default: the current
   directory), so a BIDS layout is kept, and each is checked against the
-  server's MD5 when the listing has one. `--dry-run` lists them with their
-  sizes. A file whose path cannot be written safely below `--out`, whose
-  path the listing does not give, or that collides with another selected
-  file (including by letter case) is refused and reported; the others still
-  download. No match, or any refused or failed file, exits 1. Without
+  server's MD5 when the listing has one; a file that differs is reported as
+  failed and kept, never removed. `--dry-run` lists them with their sizes. A
+  file whose path cannot be written safely below `--out` (on Windows also a
+  name such as `aux.py`, `a:b` or `notes.`), whose path the listing does not
+  give, or that collides with another selected file (including by letter
+  case) is refused and reported; the others still download. An expired
+  login or a server that is down stops the run and reports the rest as not
+  attempted. No match, or any refused or failed file, exits 1. Without
   `--include`/`--grep`, `--output-file` is still required and the command
   works as before. The glob option is not called `--file`: until 0.7.0 that
   was this command's name for `--output-file`.
