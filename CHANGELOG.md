@@ -27,6 +27,9 @@ All notable changes to this project will be documented in this file.
 
 **Fixes**
 
+- `session download` and `scan download` refuse a session ID of `CONIN$` or
+  `CONOUT$` as the output directory name, on every platform, as they already
+  refused `CON` and `NUL`. Windows reserves both names for the console.
 - `project transfer` now continues when the destination answers 409 to
   creating a scan that already exists, as intended. The handler for that case
   caught an exception the client never raises, so the 409 failed the scan's

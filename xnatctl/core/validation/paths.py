@@ -30,9 +30,10 @@ ALLOWED_ARCHIVE_EXTENSIONS = {".zip", ".tar", ".tar.gz", ".tgz"}
 # reserved by Windows the same way -- included alongside the plain-digit
 # forms rather than relying on NFC normalization to catch them, since these
 # are distinct precomposed characters, not a decomposition of the ASCII
-# digit.
+# digit. CONIN$ and CONOUT$ name the console's input and output buffers and
+# are reserved the same way; the set matches CPython's ntpath list.
 WINDOWS_RESERVED_BASENAMES = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
     | {"COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"}

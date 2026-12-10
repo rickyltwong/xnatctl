@@ -291,15 +291,17 @@ scope the command supports: a session, ``--scan``, ``-P`` and ``-P`` with
 Every path comes from the server's file listing, so some files are refused
 rather than written:
 
-- on every platform: a path that is absolute, has a backslash, an empty,
-  ``.`` or ``..`` segment, or a control character such as a newline, or that
-  would land outside ``--out`` (through a symlink inside it, or a symlink
-  loop, for example).
+- on every platform: a path that is absolute, has a backslash, an empty
+  segment or one made only of dots or whitespace (``..``, ``...``, a single
+  space), or a control character such as a newline, or that would land
+  outside ``--out`` (through a symlink inside it, or a symlink loop, for
+  example).
 - on Windows only, a name Windows cannot write as it is: one containing ``:``
   (a drive letter or an alternate data stream) or any of ``< > " | ? *``, one
   ending in a dot or space, or a reserved device name with or without an
-  extension (``CON``, ``PRN``, ``AUX``, ``NUL``, ``COM1``-``COM9``,
-  ``LPT1``-``LPT9``, so ``code/aux.py`` too).
+  extension, spaces before the extension included (``CON``, ``PRN``,
+  ``AUX``, ``NUL``, ``CONIN$``, ``CONOUT$``, ``COM1``-``COM9``,
+  ``LPT1``-``LPT9``, so ``code/aux.py`` and ``nul .txt`` too).
 - every row the listing gives no usable URI for, whether or not it matches,
   since its path is unknown. If no row has one, the listing itself is
   reported as unusable.
@@ -311,12 +313,18 @@ Dotfiles and other ordinary names, such as ``.bidsignore`` or
 ``code/convert.py``, are written as they are. ``--dry-run`` shows each refused
 file with the reason and exits 1; with ``-q`` it prints only the paths that
 would download. A real run downloads the other files, lists the refused and
-failed ones, and exits 1.
+failed ones, and exits 1. In the dry-run table and that list, a path or reason
+with a control character, such as a newline or a terminal escape, is shown
+escaped the way Python writes it (``'a\nb.txt'``), never raw; JSON output
+escapes it as JSON does.
 
 When the listing has a file's MD5, the download is checked against it. A file
 that does not match is reported as failed, and the command exits 1, but the
 file is kept, as ``session download --verify`` keeps it: a stale catalog
 checksum must not make a file impossible to fetch. Nothing is ever removed.
+The JSON summary's ``files`` and ``bytes`` count only the files that
+downloaded and matched, so a file kept this way is in neither; its item is
+``failed``.
 
 A failure that would repeat for every file stops the run: an expired or
 rejected login, a server that cannot be reached, a connection that times out,

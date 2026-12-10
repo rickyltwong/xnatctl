@@ -89,6 +89,8 @@ _INDEPENDENT_WINDOWS_RESERVED_NAMES = (
     "LPT¹",
     "LPT²",
     "LPT³",
+    "CONIN$",
+    "CONOUT$",
 )
 windows_reserved_names = st.sampled_from(_INDEPENDENT_WINDOWS_RESERVED_NAMES)
 windows_invalid_filename_chars = st.sampled_from(list('<>"|?*'))

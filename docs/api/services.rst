@@ -111,7 +111,9 @@ does not raise for a file: it returns a
 :class:`~xnatctl.services.downloads.ResourceFilesDownload` with one
 :class:`~xnatctl.services.downloads.FileDownloadResult` per file, in order --
 ``error`` is None on success, and ``not_attempted`` marks files the run never
-reached. A failure that would repeat for every file (an expired or rejected
+reached. A refused file's ``error`` is the reason alone, without the path,
+which may hold control characters. A file kept after an MD5 difference has
+``error`` set and still reports ``bytes_written``. A failure that would repeat for every file (an expired or rejected
 login, an unreachable server, a connect timeout, retries exhausted on 429,
 502, 503 or 504) ends the run early and is returned as ``stopped_by`` rather
 than raised, so the files already written are still reported.

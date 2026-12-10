@@ -275,8 +275,9 @@ def _windows_problem(segments: list[str]) -> str | None:
             return 'contains one of < > " | ? *, which Windows cannot write in a file name'
         if segment[-1] in ". ":
             return "has a name ending in a dot or space, which Windows drops"
-        if segment.split(".", 1)[0].upper() in WINDOWS_RESERVED_BASENAMES:
-            return "has a reserved Windows device name (CON, NUL, AUX, COM1, ...)"
+        # Windows ignores spaces before the extension: "nul .txt" is NUL.
+        if segment.partition(".")[0].rstrip(" ").upper() in WINDOWS_RESERVED_BASENAMES:
+            return "has a reserved Windows device name (CON, NUL, AUX, COM1, CONIN$, ...)"
     return None
 
 
@@ -286,8 +287,8 @@ def _path_problem(path: str) -> str | None:
         return "is an absolute path"
     if "\\" in path:
         return "contains a backslash"
-    if any(s in ("", ".", "..") for s in segments):
-        return "has an empty, '.' or '..' segment"
+    if any(not s.strip() or not s.strip(".") for s in segments):
+        return "has an empty segment, or one made only of dots or whitespace ('..', '...', ' ')"
     if any(ch < "\x20" or ch == "\x7f" for ch in path):
         return "contains a control character (a newline or NUL, for example)"
     if os.name == "nt":
@@ -295,20 +296,21 @@ def _path_problem(path: str) -> str | None:
     return None
 
 
-def _destination(output_dir: Path, path: str) -> Path:
-    """Where *path* is written below *output_dir*.
+def _refusal(output_dir: Path, path: str) -> str | None:
+    """Why *path* cannot be written below *output_dir*, or None if it can.
 
-    Refuses, on every platform, an absolute path, a backslash, an empty,
-    ``.`` or ``..`` segment, a control character, and anything that resolves
-    outside *output_dir*, through a symlink inside it or a symlink loop
-    included. On Windows it also refuses what Windows cannot write verbatim:
-    a ``:`` (a drive letter or an alternate data stream), ``< > " | ? *``, a
-    name ending in a dot or space, and a reserved device name such as
-    ``aux.py``. Dotfiles and other ordinary names (``.bidsignore``,
+    Refuses, on every platform, an absolute path, a backslash, an empty
+    segment or one made only of dots or whitespace (``..``, ``...``, a single
+    space), a control character, and anything that resolves outside *output_dir*,
+    through a symlink inside it or a symlink loop included. On Windows it
+    also refuses what Windows cannot write verbatim: a ``:`` (a drive letter
+    or an alternate data stream), ``< > " | ? *``, a name ending in a dot or
+    space, and a reserved device name such as ``aux.py``, ``nul .txt`` or
+    ``CONIN$``. Dotfiles and other ordinary names (``.bidsignore``,
     ``code/convert.py``) are written as they are.
 
-    Raises:
-        PathValidationError: If *path* is refused.
+    The reason does not repeat the path, which may hold control characters:
+    callers show the path beside it.
     """
     problem = _path_problem(path)
     if problem is None:
@@ -320,9 +322,9 @@ def _destination(output_dir: Path, path: str) -> Path:
             problem = "cannot be resolved below the output directory (a symlink loop?)"
         else:
             if inside:
-                return dest
+                return None
             problem = "leads outside the output directory"
-    raise PathValidationError(path, f"the server's path {problem}")
+    return f"the server's path {problem}"
 
 
 def _listing_rows(data: Any, resource_label: str) -> list[dict[str, Any]]:
@@ -416,11 +418,13 @@ class _ResourceFilesDownloadMixin(BaseService):
     def _download_one(
         self, ref: ResourceRef, selected: SelectedFile, output_dir: Path
     ) -> FileDownloadResult:
-        if selected.error is not None:
-            return FileDownloadResult(path=selected.path, bytes_written=None, error=selected.error)
+        error = selected.error or _refusal(output_dir, selected.path)
+        if error is not None:
+            return FileDownloadResult(path=selected.path, bytes_written=None, error=error)
+        segments = selected.path.split("/")
+        dest = output_dir.joinpath(*segments)
         try:
-            dest = _destination(output_dir, selected.path)
-            url = HierarchyService.build_resource_path(ref, "files", *selected.path.split("/"))
+            url = HierarchyService.build_resource_path(ref, "files", *segments)
             dest.parent.mkdir(parents=True, exist_ok=True)
             streamed = stream_to_file(self.client, url, dest)
             if selected.digest is not None:
@@ -458,8 +462,4 @@ class _ResourceFilesDownloadMixin(BaseService):
 def _check_destination(selected: SelectedFile, output_dir: Path) -> SelectedFile:
     if selected.error is not None:
         return selected
-    try:
-        _destination(output_dir, selected.path)
-    except PathValidationError as exc:
-        return replace(selected, error=str(exc))
-    return selected
+    return replace(selected, error=_refusal(output_dir, selected.path))

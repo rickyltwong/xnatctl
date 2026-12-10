@@ -1230,7 +1230,7 @@ class TestResourceDownloadSelectedFilesFailures:
 
         assert result.exit_code == 1, result.output
         row = next(line for line in result.stdout.splitlines() if "../escape.txt" in line)
-        assert "Invalid path" in row
+        assert "the server's path" in row
         assert "1 of 2 files would be refused" in result.stderr
         assert urls == []
 
@@ -1339,6 +1339,69 @@ class TestResourceDownloadSelectedFilesFailures:
         assert "MD5 differs from the catalog" in result.output
         assert "the file is kept" in result.output
         assert (tmp_path / "a.txt").read_bytes() == b"abc"
+
+    def test_json_counts_a_file_kept_after_an_md5_difference_in_neither_files_nor_bytes(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        import hashlib
+
+        from xnatctl.models.progress import TransferSummary
+
+        client = _mock_client()
+        _bids_listing(client, {"a.txt": b"abc", "b.txt": b"bb"})
+        rows = client.get_json.return_value["ResultSet"]["Result"]
+        rows[0]["digest"] = hashlib.md5(b"other").hexdigest()
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*", "--out", str(tmp_path), "-o", "json"],
+        )
+
+        assert result.exit_code == 1, result.output
+        summary = TransferSummary.model_validate(json.loads(result.stdout))
+        assert (summary.status, summary.files, summary.bytes) == ("partial", 1, 2)
+        assert [(i.id, i.status) for i in summary.items] == [
+            ("a.txt", "failed"),
+            ("b.txt", "success"),
+        ]
+        assert (tmp_path / "a.txt").read_bytes() == b"abc"
+
+    def test_dry_run_table_escapes_a_path_with_control_characters(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        _bids_listing(client, {"a\nb.txt": b"x", "c\x1b[2Jd.txt": b"y", "ok.txt": b"ok"})
+
+        result = _invoke(
+            runner,
+            client,
+            ["XNAT_E00001", "BIDS", "--include", "*", "--out", str(tmp_path), "--dry-run"],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "'a\\nb.txt'" in result.stdout
+        assert "'c\\x1b[2Jd.txt'" in result.stdout
+        assert "c\x1b[2Jd" not in result.output
+        assert "2 of 3 files would be refused" in result.stderr
+
+    def test_failure_list_escapes_a_path_with_control_characters(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        urls = _bids_listing(client, {"a\nb.txt": b"x", "c\x1b[2Jd.txt": b"y", "ok.txt": b"ok"})
+
+        result = _invoke(
+            runner, client, ["XNAT_E00001", "BIDS", "--include", "*", "--out", str(tmp_path)]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "  - 'a\\nb.txt': the server's path contains a control character" in result.stderr
+        assert "  - 'c\\x1b[2Jd.txt': the server's path contains a control character" in (
+            result.stderr
+        )
+        assert "c\x1b[2Jd" not in result.output
+        assert urls == [f"{_BIDS_FILES}/ok.txt"]
 
     def _expire_on(self, client: MagicMock, failing: str) -> None:
         from xnatctl.core.exceptions import SessionExpiredError
