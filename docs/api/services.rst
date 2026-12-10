@@ -103,6 +103,27 @@ rather than by parsing a string.
    except DownloadError as exc:
        ...  # exc.__cause__ carries the underlying failure
 
+**Selected resource files return per-file results.**
+:meth:`~xnatctl.services.downloads.DownloadService.find_resource_files` raises
+like a single-target operation when the listing itself fails or is not a
+``ResultSet``. :meth:`~xnatctl.services.downloads.DownloadService.download_resource_files`
+does not raise for a file: it returns a
+:class:`~xnatctl.services.downloads.ResourceFilesDownload` with one
+:class:`~xnatctl.services.downloads.FileDownloadResult` per file, in order --
+``error`` is None on success, and ``not_attempted`` marks files the run never
+reached. A failure that would repeat for every file (an expired or rejected
+login, an unreachable server, a connect timeout, retries exhausted on 429,
+502, 503 or 504) ends the run early and is returned as ``stopped_by`` rather
+than raised, so the files already written are still reported.
+
+.. code-block:: python
+
+   files = service.find_resource_files(ref, globs=["*_T1w.nii.gz"], patterns=[], output_dir=out)
+   outcome = service.download_resource_files(ref, files, out)
+   failed = [r for r in outcome.results if r.error is not None]
+   if outcome.stopped_by is not None:
+       raise outcome.stopped_by  # e.g. SessionExpiredError
+
 **Batch operations return a summary.** A method that fans out over many items
 (``download_scans``, the ``upload_dicom_*`` family)
 keeps returning a :class:`~xnatctl.models.progress.DownloadSummary` or

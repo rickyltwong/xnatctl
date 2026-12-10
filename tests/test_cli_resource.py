@@ -1294,8 +1294,51 @@ class TestResourceDownloadSelectedFilesFailures:
         )
 
         assert result.exit_code == 1, result.output
-        assert "not a ResultSet" in result.output
+        assert "no 'ResultSet' field" in " ".join(result.output.split())
         assert "No file in resource" not in result.output
+
+    def test_quiet_dry_run_lists_only_the_paths_that_would_download(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        client = _mock_client()
+        _bids_listing(client, {"../escape.txt": b"x", "ok.txt": b"ok", "z.txt": b"z"})
+
+        result = _invoke(
+            runner,
+            client,
+            [
+                "XNAT_E00001",
+                "BIDS",
+                "--include",
+                "*.txt",
+                "--out",
+                str(tmp_path),
+                "--dry-run",
+                "-q",
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert result.stdout.splitlines() == ["ok.txt", "z.txt"]
+
+    def test_an_md5_difference_keeps_the_file_and_exits_nonzero(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        import hashlib
+
+        client = _mock_client()
+        _bids_listing(client, {"a.txt": b"abc"})
+        rows = client.get_json.return_value["ResultSet"]["Result"]
+        rows[0]["digest"] = hashlib.md5(b"other").hexdigest()
+
+        result = _invoke(
+            runner, client, ["XNAT_E00001", "BIDS", "--include", "*", "--out", str(tmp_path)]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "MD5 differs from the catalog" in result.output
+        assert "the file is kept" in result.output
+        assert (tmp_path / "a.txt").read_bytes() == b"abc"
 
     def _expire_on(self, client: MagicMock, failing: str) -> None:
         from xnatctl.core.exceptions import SessionExpiredError

@@ -701,7 +701,8 @@ leading dot, so ``anat/*`` matches only a top-level ``anat/`` and ``*/anat/*``
 one at any depth. A regex is searched in the path. Each match is written under
 its path in the resource below ``--out`` (default: the current directory), so a
 BIDS layout is kept, and is checked against the server's MD5 when the listing
-has one. ``--dry-run`` lists the matches and their sizes without downloading.
+has one (a file that differs is kept and reported as failed). ``--dry-run``
+lists the matches and their sizes without downloading.
 If nothing matches, or a file is refused or fails, the command exits 1; see
 :doc:`downloading` for which paths are refused.
 

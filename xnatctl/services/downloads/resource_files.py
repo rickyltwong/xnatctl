@@ -20,16 +20,24 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
+import httpx
+from pydantic import ValidationError
+
 from xnatctl.core.exceptions import (
     AuthenticationError,
-    DownloadError,
+    HTTPResponseError,
     PathValidationError,
+    RequestTimeoutError,
     RetryExhaustedError,
     ServerUnreachableError,
     XNATCtlError,
 )
 from xnatctl.core.logging import FILE_ONLY_ATTR
 from xnatctl.core.validation import check_no_casefold_collision
+from xnatctl.core.validation.paths import (
+    WINDOWS_INVALID_FILENAME_CHARS,
+    WINDOWS_RESERVED_BASENAMES,
+)
 from xnatctl.models.hierarchy import ResourceRef
 
 from ..base import BaseService
@@ -43,15 +51,38 @@ logger = logging.getLogger(__name__)
 # /data[/projects/P][/subjects/S][/experiments/E][/scans/N]/resources/R/files/...
 _PARENT_MARKERS = ("projects", "subjects", "experiments", "scans")
 
-_DRIVE_LETTER = re.compile(r"[A-Za-z]:")
 _MD5_HEX = re.compile(r"[0-9a-fA-F]{32}")
 
-# After one of these, every later file would fail the same way (a dead
-# session, or a server that is down after the whole retry ladder), so the
-# run stops instead of paying that cost again for each remaining file.
-_STOPS_THE_RUN = (AuthenticationError, RetryExhaustedError, ServerUnreachableError)
+# Statuses that, still failing after the client's whole retry ladder, say
+# the server or a proxy in front of it is overloaded or down, not that this
+# one file is broken. A 500 that outlasts the retries stays one file's
+# failure.
+_OUTAGE_STATUSES = frozenset({429, 502, 503, 504})
 
 NOT_ATTEMPTED = "not attempted: the download stopped before this file"
+NO_USABLE_URI = (
+    "the server's listing has no usable URI for this file, so its path in the resource is unknown"
+)
+
+
+def _stops_the_run(exc: XNATCtlError) -> bool:
+    """Whether *exc* would fail every later file the same way.
+
+    A dead or rejected login, a server that cannot be reached, a connect
+    timeout (raised at once, without retries), and retries exhausted on an
+    outage status. Paying for each again per remaining file only delays the
+    report.
+    """
+    if isinstance(exc, AuthenticationError | ServerUnreachableError):
+        return True
+    if isinstance(exc, RequestTimeoutError):
+        return isinstance(exc.__cause__, httpx.ConnectTimeout)
+    if isinstance(exc, RetryExhaustedError):
+        last = exc.last_error
+        if isinstance(last, ServerUnreachableError):
+            return True
+        return isinstance(last, HTTPResponseError) and last.status_code in _OUTAGE_STATUSES
+    return False
 
 
 @dataclass(frozen=True)
@@ -185,11 +216,12 @@ def select_resource_files(
     Matching is case-sensitive on every platform. A regex is searched in the
     path.
 
-    A selected row is returned with ``error`` set, and is never downloaded,
-    when its listing has no usable ``URI`` (so its path is unknown), when the
-    same path is listed again with different content, or when its path
-    differs from another selected path only in letter case. A row repeated
-    with the same URI and digest is kept once.
+    A row is returned with ``error`` set, and is never downloaded, when its
+    listing has no usable ``URI`` -- whether or not it would match, since its
+    path is unknown -- when the same path is listed again with different
+    content, or when its path differs from another selected path only in
+    letter case. A row repeated with the same URI, digest and size is kept
+    once.
 
     Args:
         rows: Raw file rows from the resource's file listing.
@@ -204,15 +236,16 @@ def select_resource_files(
     for raw in rows:
         row = _parse_row(raw)
         if row.path is None:
-            if row.name is not None and _selected(row.name, globs, patterns):
-                unusable.append(
-                    SelectedFile(
-                        path=row.name,
-                        size=row.size,
-                        error="the server's listing has no usable URI for this file, "
-                        "so its path in the resource is unknown",
-                    )
+            # Not matched against the filter: with the path unknown, a
+            # directory glob cannot be tested, so the row is reported rather
+            # than silently left out.
+            unusable.append(
+                SelectedFile(
+                    path=row.name or row.uri or "(a row with no Name or URI)",
+                    size=row.size,
+                    error=NO_USABLE_URI,
                 )
+            )
             continue
         if _selected(row.path, globs, patterns):
             by_path.setdefault(row.path, []).append(row)
@@ -234,50 +267,76 @@ def select_resource_files(
     return sorted([*_flag_case_collisions(selected), *unusable], key=lambda f: f.path)
 
 
+def _windows_problem(segments: list[str]) -> str | None:
+    for segment in segments:
+        if ":" in segment:
+            return "contains ':', a drive or alternate-data-stream marker on Windows"
+        if WINDOWS_INVALID_FILENAME_CHARS.intersection(segment):
+            return 'contains one of < > " | ? *, which Windows cannot write in a file name'
+        if segment[-1] in ". ":
+            return "has a name ending in a dot or space, which Windows drops"
+        if segment.split(".", 1)[0].upper() in WINDOWS_RESERVED_BASENAMES:
+            return "has a reserved Windows device name (CON, NUL, AUX, COM1, ...)"
+    return None
+
+
+def _path_problem(path: str) -> str | None:
+    segments = path.split("/")
+    if path.startswith("/"):
+        return "is an absolute path"
+    if "\\" in path:
+        return "contains a backslash"
+    if any(s in ("", ".", "..") for s in segments):
+        return "has an empty, '.' or '..' segment"
+    if any(ch < "\x20" or ch == "\x7f" for ch in path):
+        return "contains a control character (a newline or NUL, for example)"
+    if os.name == "nt":
+        return _windows_problem(segments)
+    return None
+
+
 def _destination(output_dir: Path, path: str) -> Path:
     """Where *path* is written below *output_dir*.
 
-    Refuses the cases that would land elsewhere or not verbatim: an absolute
-    or drive-letter path, a backslash, an empty, ``.`` or ``..`` segment, a
-    NUL, a ``:`` on Windows (an alternate data stream there), and anything
-    that resolves outside *output_dir*, through a symlink inside it included.
-    Dotfiles and other ordinary names (``.bidsignore``, ``code/aux.py``)
-    are written as they are.
+    Refuses, on every platform, an absolute path, a backslash, an empty,
+    ``.`` or ``..`` segment, a control character, and anything that resolves
+    outside *output_dir*, through a symlink inside it or a symlink loop
+    included. On Windows it also refuses what Windows cannot write verbatim:
+    a ``:`` (a drive letter or an alternate data stream), ``< > " | ? *``, a
+    name ending in a dot or space, and a reserved device name such as
+    ``aux.py``. Dotfiles and other ordinary names (``.bidsignore``,
+    ``code/convert.py``) are written as they are.
 
     Raises:
         PathValidationError: If *path* is refused.
     """
-    segments = path.split("/")
-    problem: str | None = None
-    if path.startswith("/") or _DRIVE_LETTER.match(path):
-        problem = "is an absolute path"
-    elif "\\" in path:
-        problem = "contains a backslash"
-    elif any(s in ("", ".", "..") for s in segments):
-        problem = "has an empty, '.' or '..' segment"
-    elif "\x00" in path:
-        problem = "contains a NUL character"
-    elif os.name == "nt" and ":" in path:
-        problem = "contains ':', which Windows cannot write in a file name"
+    problem = _path_problem(path)
     if problem is None:
-        dest = output_dir.joinpath(*segments)
-        if dest.resolve().is_relative_to(output_dir.resolve()):
-            return dest
-        problem = "leads outside the output directory"
+        dest = output_dir.joinpath(*path.split("/"))
+        try:
+            inside = dest.resolve().is_relative_to(output_dir.resolve())
+        except (OSError, RuntimeError):
+            # Python 3.11 and 3.12 raise RuntimeError on a symlink loop.
+            problem = "cannot be resolved below the output directory (a symlink loop?)"
+        else:
+            if inside:
+                return dest
+            problem = "leads outside the output directory"
     raise PathValidationError(path, f"the server's path {problem}")
 
 
 def _listing_rows(data: Any, resource_label: str) -> list[dict[str, Any]]:
-    if isinstance(data, list):
-        return [row for row in data if isinstance(row, dict)]
-    if isinstance(data, dict):
-        result_set = data.get("ResultSet")
-        if isinstance(result_set, dict) and isinstance(result_set.get("Result"), list):
-            return [row for row in result_set["Result"] if isinstance(row, dict)]
-    raise DownloadError(
-        f"The server's file listing for resource {resource_label} is not a ResultSet",
-        resource_label,
-    )
+    what = f"listing the files of resource {resource_label}"
+    try:
+        rows = HierarchyService.extract_rows_strict(data, what)
+    except ValidationError as exc:
+        raise XNATCtlError(f"Unexpected response while {what}: {exc}") from exc
+    if rows and all(_parse_row(row).path is None for row in rows):
+        raise XNATCtlError(
+            f"Unexpected response while {what}: none of its {len(rows)} rows has a usable "
+            "URI, so no file's path in the resource is known."
+        )
+    return rows
 
 
 class _ResourceFilesDownloadMixin(BaseService):
@@ -296,7 +355,8 @@ class _ResourceFilesDownloadMixin(BaseService):
         ``output_dir`` is refused here too, so a dry run shows it.
 
         Raises:
-            DownloadError: If the listing is not a ``ResultSet``.
+            XNATCtlError: If the listing is not a ``ResultSet``, or no row of
+                it has a usable URI.
         """
         data = self.client.get_json(HierarchyService.build_resource_path(ref, "files"))
         rows = _listing_rows(data, ref.resource_label)
@@ -315,9 +375,11 @@ class _ResourceFilesDownloadMixin(BaseService):
 
         A refused file (``error`` set) or any one file that fails does not
         stop the others. When the listing has the file's MD5, the download
-        is checked against it, and a mismatching file is removed. An
-        authentication error, exhausted retries or an unreachable server
-        stop the run: the remaining files are reported as not attempted.
+        is checked against it; a mismatching file is reported as failed and
+        kept, never removed. A failure that would repeat for every file (see
+        :func:`_stops_the_run`) stops the run: the remaining files are
+        reported as not attempted, and the error is returned as
+        ``stopped_by`` rather than raised.
 
         Args:
             ref: The resource the files belong to.
@@ -343,7 +405,7 @@ class _ResourceFilesDownloadMixin(BaseService):
                 continue
             try:
                 result = self._download_one(ref, selected, output_dir)
-            except _STOPS_THE_RUN as exc:
+            except XNATCtlError as exc:
                 stopped_by = exc
                 result = FileDownloadResult(path=selected.path, bytes_written=None, error=str(exc))
             results.append(result)
@@ -362,26 +424,35 @@ class _ResourceFilesDownloadMixin(BaseService):
             dest.parent.mkdir(parents=True, exist_ok=True)
             streamed = stream_to_file(self.client, url, dest)
             if selected.digest is not None:
+                expected = selected.digest.lower()
                 actual = _md5_file(dest)
-                if actual != selected.digest.lower():
-                    dest.unlink(missing_ok=True)
+                if actual != expected:
+                    # Kept, like session download --verify: a stale catalog
+                    # digest must not make the file impossible to fetch.
                     return FileDownloadResult(
                         path=selected.path,
-                        bytes_written=None,
-                        error=f"MD5 mismatch: the server lists {selected.digest.lower()}, "
-                        f"the download has {actual}; the file was removed",
+                        bytes_written=streamed.bytes_written,
+                        error=f"MD5 differs from the catalog (expected {expected}, "
+                        f"got {actual}); the file is kept",
                     )
-        except _STOPS_THE_RUN:
-            raise
-        except (XNATCtlError, OSError) as exc:
-            logger.exception(
-                "Downloading %s from resource %s failed",
-                selected.path,
-                ref.resource_label,
-                extra={FILE_ONLY_ATTR: True},
-            )
-            return FileDownloadResult(path=selected.path, bytes_written=None, error=str(exc))
+        except XNATCtlError as exc:
+            if _stops_the_run(exc):
+                raise
+            return self._failed(ref, selected, exc)
+        except OSError as exc:
+            return self._failed(ref, selected, exc)
         return FileDownloadResult(path=selected.path, bytes_written=streamed.bytes_written)
+
+    @staticmethod
+    def _failed(ref: ResourceRef, selected: SelectedFile, exc: Exception) -> FileDownloadResult:
+        logger.error(
+            "Downloading %s from resource %s failed",
+            selected.path,
+            ref.resource_label,
+            exc_info=exc,
+            extra={FILE_ONLY_ATTR: True},
+        )
+        return FileDownloadResult(path=selected.path, bytes_written=None, error=str(exc))
 
 
 def _check_destination(selected: SelectedFile, output_dir: Path) -> SelectedFile:
