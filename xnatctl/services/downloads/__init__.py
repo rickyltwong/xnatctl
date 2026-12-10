@@ -11,6 +11,7 @@ from ..resources import ResourceService as ResourceService
 from ..sessions import SessionService as SessionService
 from .resource_files import (
     FileDownloadResult,
+    ResourceFilesDownload,
     SelectedFile,
     _ResourceFilesDownloadMixin,
     select_resource_files,
@@ -25,6 +26,7 @@ __all__ = [
     "DownloadOutcome",
     "DownloadService",
     "FileDownloadResult",
+    "ResourceFilesDownload",
     "ScanResult",
     "SelectedFile",
     "StreamedFile",
