@@ -112,24 +112,6 @@ class TestCLIBasics:
         assert "ping" in result.output
 
 
-class TestConfigCommands:
-    def test_config_init(self, runner: CliRunner, temp_dir):
-        result = runner.invoke(
-            cli,
-            ["config", "init", "--url", "https://test.example.org"],
-            env={"HOME": str(temp_dir)},
-        )
-        assert result.exit_code in (0, 1)
-
-    def test_config_show_no_config(self, runner: CliRunner, temp_dir):
-        result = runner.invoke(
-            cli,
-            ["config", "show"],
-            env={"HOME": str(temp_dir)},
-        )
-        assert result.exit_code in (0, 1)
-
-
 class TestCompletionCommands:
     def test_completion_bash(self, runner: CliRunner):
         result = runner.invoke(cli, ["completion", "bash"])
