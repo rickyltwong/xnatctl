@@ -5,21 +5,28 @@ from __future__ import annotations
 import builtins
 import logging
 import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
 
 from xnatctl.core.exceptions import (
     InputValidationError,
+    InvalidIdentifierError,
     OperationError,
     ResourceNotFoundError,
     XNATCtlError,
 )
 from xnatctl.core.logging import FILE_ONLY_ATTR
-from xnatctl.core.validation import quote_path_segment
+from xnatctl.core.validation import quote_path_segment, validate_xnat_label
 from xnatctl.models.subject import Subject
 
-from .experiment_history import change_and_confirm, unconfirmed_earlier_changes
+from .experiment_history import (
+    UnconfirmedChangeError,
+    change_and_confirm,
+    unconfirmed_earlier_changes,
+)
 from .hierarchy import HierarchyService
 from .subjects_sharing import _SubjectSharingMixin
 
@@ -245,66 +252,54 @@ class SubjectService(_SubjectSharingMixin):
 
         return self.get(new_label, project=project)
 
+    def rename_run(self, project: str, *, dry_run: bool = False) -> SubjectRenameRun:
+        """Start a :class:`SubjectRenameRun` over the project's subjects as XNAT lists them now.
+
+        :meth:`rename_batch` and :meth:`rename_pattern` run one; use this
+        directly to apply your own pairs, or to read what a run did before
+        it raised.
+        """
+        labels = (row.get("label") for row in self.list_rows(project))
+        # dict.fromkeys drops a repeated label and keeps XNAT's order.
+        unique = dict.fromkeys(label for label in labels if isinstance(label, str) and label)
+        return SubjectRenameRun(
+            service=self, project=project, subject_labels=tuple(unique), dry_run=dry_run
+        )
+
     def rename_batch(
         self,
         project: str,
-        mapping: dict[str, str],
+        mapping: Mapping[str, str],
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Batch rename subjects using a mapping.
+        """Rename subjects by a mapping, as ``subject rename --mapping`` does.
+
+        A new label that another subject already has merges the subject into
+        that one. :class:`SubjectRenameRun` says what is skipped, what fails
+        and when the run stops. To keep the record of a run that raises, use
+        :meth:`rename_run` and read the run.
 
         Args:
             project: Project ID
-            mapping: Dict of old_label -> new_label
+            mapping: Old label -> new label, applied in order. Keys are
+                subject labels; an accession ID is skipped as not found.
             dry_run: Preview changes without applying
 
         Returns:
-            Summary dict with renamed, skipped, errors
+            A dict with five keys. ``renamed`` and ``merged`` are lists of
+            ``{"from", "to"}`` dicts. ``skipped`` is a list of
+            ``{"label", "reason"}`` dicts. ``errors`` is a list of
+            ``{"label", "error"}`` dicts, one per merge that failed.
+            ``dry_run`` is the argument of the same name.
+
+        Raises:
+            UnconfirmedChangeError: A merge could not be confirmed finished.
+            XNATCtlError: XNAT refused a relabel; the run ends there.
         """
-        results: dict[str, Any] = {
-            "renamed": [],
-            "skipped": [],
-            "errors": [],
-            "dry_run": dry_run,
-        }
-
-        for old_label, new_label in mapping.items():
-            try:
-                if dry_run:
-                    self.get(old_label, project=project)
-                    results["renamed"].append(
-                        {
-                            "from": old_label,
-                            "to": new_label,
-                        }
-                    )
-                else:
-                    self.rename(old_label, new_label, project=project)
-                    results["renamed"].append(
-                        {
-                            "from": old_label,
-                            "to": new_label,
-                        }
-                    )
-            except ResourceNotFoundError:
-                results["skipped"].append(
-                    {
-                        "label": old_label,
-                        "reason": "not found",
-                    }
-                )
-            except Exception as e:
-                logger.exception(
-                    "subject rename failed for %s", old_label, extra={FILE_ONLY_ATTR: True}
-                )
-                results["errors"].append(
-                    {
-                        "label": old_label,
-                        "error": str(e),
-                    }
-                )
-
-        return results
+        run = self.rename_run(project, dry_run=dry_run)
+        for label, target in mapping.items():
+            run.apply(label, target)
+        return run.summary()
 
     def rename_pattern(
         self,
@@ -312,118 +307,39 @@ class SubjectService(_SubjectSharingMixin):
         match_pattern: str,
         to_template: str,
         dry_run: bool = False,
-        merge: bool = False,
     ) -> dict[str, Any]:
-        """Rename subjects matching a pattern.
+        """Rename subjects whose whole label matches a pattern, as ``subject rename --pattern`` does.
+
+        A new label that another subject already has merges the subject into
+        that one. :class:`SubjectRenameRun` says what is skipped, what fails
+        and when the run stops.
 
         Args:
             project: Project ID
-            match_pattern: Regex pattern with capture groups
-            to_template: Template using {1}, {2} for groups
+            match_pattern: Regex that must match the whole label
+            to_template: New label; ``{1}``, ``{2}``... are the capture groups
+                and ``{project}`` is the project ID
             dry_run: Preview changes without applying
-            merge: Allow merging into existing subjects
 
         Returns:
-            Summary dict with renamed, merged, skipped, errors
+            The same dict as :meth:`rename_batch`.
+
+        Raises:
+            InputValidationError: ``match_pattern`` is not a valid regex.
+            UnconfirmedChangeError: A merge could not be confirmed finished.
+            XNATCtlError: XNAT refused a relabel; the run ends there.
         """
         try:
             pattern = re.compile(match_pattern)
         except re.error as e:
             raise InputValidationError(f"Invalid regex pattern: {e}") from e
 
-        subjects = self.list(project=project)
-        results: dict[str, Any] = {
-            "renamed": [],
-            "merged": [],
-            "skipped": [],
-            "errors": [],
-            "dry_run": dry_run,
-        }
-
-        mapping: dict[str, str] = {}
-        for subject in subjects:
-            label = subject.label or subject.id
-            match = pattern.match(label)
-            if match:
-                new_label = to_template
-                for i, group in enumerate(match.groups(), 1):
-                    new_label = new_label.replace(f"{{{i}}}", group or "")
-                mapping[label] = new_label
-
-        target_labels: dict[str, builtins.list[str]] = {}
-        for old_label, new_label in mapping.items():
-            if new_label not in target_labels:
-                target_labels[new_label] = []
-            target_labels[new_label].append(old_label)
-
-        for new_label, old_labels in target_labels.items():
-            if len(old_labels) > 1:
-                if merge:
-                    for old_label in old_labels:
-                        if dry_run:
-                            results["merged"].append(
-                                {
-                                    "from": old_label,
-                                    "to": new_label,
-                                }
-                            )
-                        else:
-                            self._rename_into(results, "merged", old_label, new_label, project)
-                else:
-                    for old_label in old_labels:
-                        results["skipped"].append(
-                            {
-                                "label": old_label,
-                                "reason": f"would merge into {new_label} (use --merge)",
-                            }
-                        )
-            else:
-                old_label = old_labels[0]
-                if old_label == new_label:
-                    results["skipped"].append(
-                        {
-                            "label": old_label,
-                            "reason": "no change",
-                        }
-                    )
-                elif dry_run:
-                    results["renamed"].append(
-                        {
-                            "from": old_label,
-                            "to": new_label,
-                        }
-                    )
-                else:
-                    self._rename_into(results, "renamed", old_label, new_label, project)
-
-        return results
-
-    def _rename_into(
-        self,
-        results: dict[str, Any],
-        bucket: Literal["renamed", "merged"],
-        old_label: str,
-        new_label: str,
-        project: str,
-    ) -> None:
-        try:
-            self.rename(old_label, new_label, project=project)
-            results[bucket].append(
-                {
-                    "from": old_label,
-                    "to": new_label,
-                }
-            )
-        except Exception as e:
-            logger.exception(
-                "subject rename failed for %s", old_label, extra={FILE_ONLY_ATTR: True}
-            )
-            results["errors"].append(
-                {
-                    "label": old_label,
-                    "error": str(e),
-                }
-            )
+        run = self.rename_run(project, dry_run=dry_run)
+        for label, target, _ in plan_pattern_renames(
+            run.subject_labels, [(pattern, to_template, None)], project
+        ):
+            run.apply(label, target)
+        return run.summary()
 
     def get_sessions(
         self,
@@ -705,8 +621,8 @@ class SubjectService(_SubjectSharingMixin):
         """PUT a new label on a subject and return the raw response.
 
         ``new_label`` is validated by the caller (see
-        ``cli/subject.py::_validate_rename_target``) before it reaches here --
-        it is CLI/patterns-file-derived text (regex substitution, template
+        :meth:`SubjectRenameRun.apply`) before it reaches here -- it is
+        CLI/patterns-file-derived text (regex substitution, template
         expansion), not a value XNAT has already round-tripped.
         """
         return self.client.put(
@@ -798,3 +714,167 @@ class SubjectService(_SubjectSharingMixin):
             return self.client.put(path, params=params)
         except ResourceNotFoundError as e:
             raise ResourceNotFoundError("subject", subject_id) from e
+
+
+RenameRule = tuple[re.Pattern[str], str, str | None]
+"""A compiled pattern, its target template and an optional description."""
+
+
+def _apply_rename_template(template: str, project: str, groups: tuple[str | None, ...]) -> str:
+    """Fill ``{project}`` and the ``{1}``, ``{2}``... capture groups of a rename template."""
+    target = template.replace("{project}", project)
+    for i, group in enumerate(groups, start=1):
+        target = target.replace(f"{{{i}}}", group or "")
+    return target
+
+
+def plan_pattern_renames(
+    labels: Iterable[str], rules: Sequence[RenameRule], project: str
+) -> list[tuple[str, str, str | None]]:
+    """Pair each label with the target of the first rule that matches the whole label.
+
+    Each rule is a :data:`RenameRule`: a compiled regex, a target template
+    in which ``{project}`` is the project ID and ``{1}``, ``{2}``... are the
+    regex's capture groups (a group that did not match is empty), and an
+    optional description.
+
+    Returns ``(label, target, description)`` in label order. A label that no
+    rule matches is left out.
+    """
+    planned: list[tuple[str, str, str | None]] = []
+    for label in labels:
+        for regex, template, description in rules:
+            match = regex.fullmatch(label)
+            if match:
+                target = _apply_rename_template(template, project, match.groups())
+                planned.append((label, target, description))
+                break
+    return planned
+
+
+@dataclass(frozen=True)
+class SubjectRenameOutcome:
+    """What :meth:`SubjectRenameRun.apply` did with one subject.
+
+    ``action`` is ``"renamed"``, ``"merged"``, ``"skipped"`` or ``"failed"``
+    (a merge that failed). ``experiments_moved`` is how many experiments a
+    merge moved; it is ``None`` for every other action and in a dry run.
+    """
+
+    action: Literal["renamed", "merged", "skipped", "failed"]
+    experiments_moved: int | None = None
+
+
+@dataclass
+class SubjectRenameRun:
+    """Relabel subjects of one project, in order; the engine of ``subject rename``.
+
+    A new label that no subject has yet is a relabel. A new label that
+    another subject already has is a merge into that subject
+    (:meth:`SubjectService.merge_subjects`). ``current_labels`` starts as
+    ``subject_labels`` and follows every change, a dry run's included, so a
+    second subject renamed into a label the first one just took is reported
+    as the merge it is.
+
+    A merge that fails is recorded in ``failed`` and the run goes on. A merge
+    that cannot be confirmed sets ``stopped`` and raises
+    :class:`UnconfirmedChangeError`, because changing more subjects could race
+    it. A relabel that XNAT refuses raises and ends the run.
+    """
+
+    service: SubjectService
+    project: str
+    subject_labels: tuple[str, ...]
+    dry_run: bool = False
+    current_labels: set[str] = field(init=False)
+    renamed: dict[str, str] = field(default_factory=dict, init=False)
+    merged: dict[str, str] = field(default_factory=dict, init=False)
+    skipped: list[tuple[str, str]] = field(default_factory=list, init=False)
+    failed: list[tuple[str, str]] = field(default_factory=list, init=False)
+    stopped: tuple[str, str] | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        self.current_labels = set(self.subject_labels)
+
+    def apply(self, label: str, target: object) -> SubjectRenameOutcome:
+        """Rename or merge subject ``label`` so it ends up as ``target``.
+
+        Raises:
+            UnconfirmedChangeError: A merge could not be confirmed finished;
+                the run stops.
+            XNATCtlError: XNAT refused the relabel; the run should end.
+            OperationError: The run has stopped; it changes nothing more.
+        """
+        if self.stopped is not None:
+            raise OperationError(
+                "subject rename",
+                f"the run stopped at {self.stopped[0]}, so it changes no more subjects",
+            )
+        if label not in self.current_labels:
+            return self._skip(label, "not found")
+        if not isinstance(target, str):
+            return self._skip(label, "invalid target label: must be a string")
+        if target == label:
+            return self._skip(label, "already matches")
+        try:
+            validate_xnat_label(target, "subject label")
+        except InvalidIdentifierError as e:
+            return self._skip(label, f"invalid target label: {e}")
+
+        if target in self.current_labels:
+            return self._merge(label, target)
+        return self._rename(label, target)
+
+    def summary(self) -> dict[str, Any]:
+        """The run as a dict.
+
+        ``renamed`` and ``merged`` hold ``{"from", "to"}`` items, ``skipped``
+        holds ``{"label", "reason"}``, ``errors`` holds ``{"label", "error"}``
+        for the merges that failed, and ``dry_run`` says whether anything
+        changed.
+        """
+        return {
+            "renamed": [{"from": old, "to": new} for old, new in self.renamed.items()],
+            "merged": [{"from": old, "to": new} for old, new in self.merged.items()],
+            "skipped": [{"label": label, "reason": reason} for label, reason in self.skipped],
+            "errors": [{"label": label, "error": error} for label, error in self.failed],
+            "dry_run": self.dry_run,
+        }
+
+    def _skip(self, label: str, reason: str) -> SubjectRenameOutcome:
+        self.skipped.append((label, reason))
+        return SubjectRenameOutcome("skipped")
+
+    def _merge(self, label: str, target: str) -> SubjectRenameOutcome:
+        moved = None
+        if not self.dry_run:
+            try:
+                result = self.service.merge_subjects(
+                    project=self.project,
+                    source_label=label,
+                    target_label=target,
+                    dry_run=False,
+                )
+                moved = int(result["experiments_moved"])
+            except UnconfirmedChangeError as e:
+                self.stopped = (label, str(e))
+                raise
+            except Exception as e:
+                logger.exception(
+                    "Merging subject %s into %s failed", label, target, extra={FILE_ONLY_ATTR: True}
+                )
+                self.failed.append((label, f"merge into {target} failed: {e}"))
+                return SubjectRenameOutcome("failed")
+        self.merged[label] = target
+        self.current_labels.discard(label)
+        return SubjectRenameOutcome("merged", experiments_moved=moved)
+
+    def _rename(self, label: str, target: str) -> SubjectRenameOutcome:
+        if not self.dry_run:
+            resp = self.service.rename_raw(self.project, label, target)
+            if resp.status_code != 200:
+                return self._skip(label, f"failed: {resp.status_code}")
+        self.renamed[label] = target
+        self.current_labels.discard(label)
+        self.current_labels.add(target)
+        return SubjectRenameOutcome("renamed")
