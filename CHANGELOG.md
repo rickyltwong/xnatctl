@@ -30,6 +30,7 @@ All notable changes to this project will be documented in this file.
   - A subject that already has its new label is skipped as "already
     matches". `rename_pattern` said "no change", and `rename_batch` sent
     the rename.
+
 **Features**
 
 - New in the Python API: `SubjectService.rename_run` returns a
