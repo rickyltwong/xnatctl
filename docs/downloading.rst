@@ -35,7 +35,7 @@ decision guide.
      - ``-E``, ``--scans``, ``-r`` / ``--resource``
    * - Download a single named resource (e.g., DICOM, NIFTI, BIDS)
      - ``resource download``
-     - positional ``SESSION_ID`` and ``RESOURCE_LABEL``, ``--scan``
+     - positional ``SESSION_ID`` and ``RESOURCE_LABEL``, ``--scan``, ``--include``, ``--grep``
 
 Start with ``session download`` when you need a full local copy. Switch to
 ``scan download`` when you only need a subset of scans. Use ``resource download``
@@ -250,8 +250,88 @@ To download a resource from a specific scan, add ``--scan``.
 
    $ xnatctl resource download XNAT_E00001 DICOM --scan 1 --output-file ./scan1_dicoms.zip
 
-The output is always a single ZIP file written to the path you specify with
+The output is a single ZIP file written to the path you specify with
 ``--output-file`` (``-f``).
+
+Selected files
+~~~~~~~~~~~~~~
+
+To pull only some files of a large resource, select them instead of passing
+``--output-file``:
+
+- ``--include GLOB`` must match a file's whole path in the resource, or its
+  whole file name, so ``--include '*_T1w.nii.gz'`` finds the file at any
+  depth. ``*`` also matches ``/`` and a leading dot, so ``--include '*'``
+  includes dotfiles. A glob with a directory in it is anchored at the
+  resource root: ``anat/*`` matches only a top-level ``anat/``, while
+  ``*/anat/*`` matches an ``anat/`` at any depth. Matching is case-sensitive.
+- ``--grep REGEX`` searches the file's path in the resource, directories
+  included, so ``--grep '/func/'`` selects everything under a ``func/``.
+
+Both repeat, and a file is downloaded when any of them matches. Each match is
+written under its path in the resource below ``--out`` (default: the current
+directory), so a BIDS layout is kept:
+
+.. code-block:: console
+
+   $ xnatctl resource download XNAT_E00001 BIDS --include '*neuromel*' --out ./bids
+   $ ls ./bids/sub-01/ses-01/anat
+   sub-01_ses-01_neuromel.json  sub-01_ses-01_neuromel.nii.gz
+
+Add ``--dry-run`` to list the matches and their sizes without downloading:
+
+.. code-block:: console
+
+   $ xnatctl resource download XNAT_E00001 BIDS --grep 'neuromel|T1w' --dry-run
+
+If nothing matches, the command says so and exits 1. Selection works at every
+scope the command supports: a session, ``--scan``, ``-P`` and ``-P`` with
+``-S``.
+
+Every path comes from the server's file listing, so some files are refused
+rather than written:
+
+- on every platform: a path that is absolute, has a backslash, an empty
+  segment or one made only of dots or whitespace (``..``, ``...``, a single
+  space), or a control character such as a newline, or that would land
+  outside ``--out`` (through a symlink inside it, or a symlink loop, for
+  example).
+- on Windows only, a name Windows cannot write as it is: one containing ``:``
+  (a drive letter or an alternate data stream) or any of ``< > " | ? *``, one
+  ending in a dot or space, or a reserved device name with or without an
+  extension, spaces before the extension included (``CON``, ``PRN``,
+  ``AUX``, ``NUL``, ``CONIN$``, ``CONOUT$``, ``COM1``-``COM9``,
+  ``LPT1``-``LPT9``, so ``code/aux.py`` and ``nul .txt`` too).
+- every row the listing gives no usable URI for, whether or not it matches,
+  since its path is unknown. If no row has one, the listing itself is
+  reported as unusable.
+- paths listed more than once with different content, and paths that differ
+  only in letter case, which would overwrite each other on Windows and macOS.
+  Every file of such a set is refused.
+
+Dotfiles and other ordinary names, such as ``.bidsignore`` or
+``code/convert.py``, are written as they are. ``--dry-run`` shows each refused
+file with the reason and exits 1; with ``-q`` it prints only the paths that
+would download. A real run downloads the other files, lists the refused and
+failed ones, and exits 1. In the dry-run table and that list, a path or reason
+with a control character, such as a newline or a terminal escape, is shown
+escaped the way Python writes it (``'a\nb.txt'``), never raw; JSON output
+escapes it as JSON does.
+
+When the listing has a file's MD5, the download is checked against it. A file
+that does not match is reported as failed, and the command exits 1, but the
+file is kept, as ``session download --verify`` keeps it: a stale catalog
+checksum must not make a file impossible to fetch. Nothing is ever removed.
+The JSON summary's ``files`` and ``bytes`` count only the files that
+downloaded and matched, so a file kept this way is in neither; its item is
+``failed``.
+
+A failure that would repeat for every file stops the run: an expired or
+rejected login, a server that cannot be reached, a connection that times out,
+or retries that run out on HTTP 429, 502, 503 or 504. The files not reached
+are reported as not attempted, and the exit code is that error's. A file whose
+retries run out on HTTP 500, or that times out while streaming, fails on its
+own.
 
 
 JSON Output
@@ -261,7 +341,10 @@ Add ``-o json`` to ``session download``, ``scan download``, or
 ``resource download`` and each prints a single ``TransferSummary`` JSON object
 to stdout once the transfer finishes -- progress and success/error text stay
 on stderr, so the two never interleave. ``--dry-run -o json`` prints the plan
-instead of running the transfer.
+instead of running the transfer: an object with ``"operation": "download"`` and
+``"dry_run": true``. For ``resource download --include``/``--grep``, the plan's
+``files`` array has one ``{"path", "size", "error"}`` entry per selected file,
+where ``error`` says why a file would be refused, or is ``null``.
 
 .. code-block:: console
 
@@ -329,9 +412,11 @@ instead of running the transfer.
      - Results for each unit the command tracks separately:
        ``{"id", "status", "error"}``. ``session download`` reports one item
        per scan (deduplicated across resource requests); ``scan download``
-       and ``resource download`` are a single atomic request, so ``items``
-       has exactly one entry, identified by what was requested (e.g. the
-       scan spec ``"1,2"`` or ``"ALL"``) rather than by individual scan IDs.
+       and a whole-resource ``resource download`` are a single atomic
+       request, so ``items`` has exactly one entry, identified by what was
+       requested (e.g. the scan spec ``"1,2"`` or ``"ALL"``) rather than by
+       individual scan IDs. ``resource download --include``/``--grep``
+       reports one item per selected file.
    * - ``verification``
      - object or null
      - Present only with ``--verify``; see below.
@@ -387,9 +472,15 @@ alike).
      - the requested scan spec, e.g. ``"1,2"`` or ``"ALL"``
      - Always exactly one item -- see :ref:`scan-download-single-item`
        below.
-   * - ``resource download``
+   * - ``resource download`` (whole resource, ``--output-file``)
      - the resource label, e.g. ``"NIFTI"``
      - Always exactly one item (one resource per invocation).
+   * - ``resource download --include``/``--grep``
+     - each selected file's path in the resource, e.g.
+       ``"sub-01/ses-01/anat/sub-01_ses-01_T1w.nii.gz"``
+     - One item per selected file, refused and not-attempted files included.
+       If the listing fails or nothing matches, one failed item with the
+       resource label.
    * - ``session upload`` (single archive)
      - the archive's file name, e.g. ``"archive.zip"``
      - Always exactly one item.

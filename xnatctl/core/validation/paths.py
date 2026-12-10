@@ -30,9 +30,10 @@ ALLOWED_ARCHIVE_EXTENSIONS = {".zip", ".tar", ".tar.gz", ".tgz"}
 # reserved by Windows the same way -- included alongside the plain-digit
 # forms rather than relying on NFC normalization to catch them, since these
 # are distinct precomposed characters, not a decomposition of the ASCII
-# digit.
+# digit. CONIN$ and CONOUT$ name the console's input and output buffers and
+# are reserved the same way; the set matches CPython's ntpath list.
 WINDOWS_RESERVED_BASENAMES = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
     | {"COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"}
@@ -126,11 +127,12 @@ def validate_local_path_component(value: str, label: str = "value") -> str:
       INSIDE the value is unaffected (``"John.Doe"``, ``"QA (v2)"`` still
       pass -- see :func:`validate_xnat_label`'s tests for the label-level
       equivalents).
-    * ``CON``, ``PRN``, ``AUX``, ``NUL``, ``COM1``-``COM9``, and
-      ``LPT1``-``LPT9`` are reserved device names on Windows, matched
-      case-insensitively against the stem regardless of extension --
-      ``"NUL"``, ``"nul.txt"``, and ``"Nul.tar.gz"`` all fail to create as a
-      normal file/directory there.
+    * ``CON``, ``PRN``, ``AUX``, ``NUL``, ``CONIN$``, ``CONOUT$``,
+      ``COM1``-``COM9``, and ``LPT1``-``LPT9`` are reserved device names on
+      Windows, matched case-insensitively against the stem regardless of
+      extension or spaces before it -- ``"NUL"``, ``"nul.txt"``,
+      ``"nul .txt"`` and ``"Nul.tar.gz"`` all fail to create as a normal
+      file/directory there.
     * A value not already in Unicode NFC form (e.g. an NFD-decomposed
       accented character) can be byte-distinct from its NFC form while
       denoting the same filename on a normalizing filesystem (macOS/HFS+ in
@@ -195,7 +197,8 @@ def validate_local_path_component(value: str, label: str = "value") -> str:
         raise PathValidationError(
             value, f"{label} cannot start or end with a dot or space (aliases on Windows)"
         )
-    stem = value.split(".", 1)[0].upper()
+    # Windows drops spaces before the extension too, so "nul .txt" is NUL.
+    stem = value.split(".", 1)[0].rstrip(" ").upper()
     if stem in WINDOWS_RESERVED_BASENAMES:
         raise PathValidationError(value, f"{label} is a reserved Windows device name")
     if value != unicodedata.normalize("NFC", value):

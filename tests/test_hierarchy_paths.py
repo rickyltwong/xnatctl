@@ -405,6 +405,9 @@ class TestValidateLocalPathComponent:
             "com9",
             "LPT1",
             "lpt9",
+            "CONIN$",
+            "conout$.log",
+            "nul .txt",
         ],
     )
     def test_windows_reserved_device_names_are_rejected(self, bad: str) -> None:

@@ -37,6 +37,24 @@ All notable changes to this project will be documented in this file.
   `SubjectRenameRun`, the engine behind `subject rename`. The run class,
   `SubjectRenameOutcome` and `plan_pattern_renames` are in
   `xnatctl.services.subjects` and are Provisional.
+- `resource download` can download selected files instead of the whole
+  resource as one ZIP. `--include GLOB` must match a file's whole path in the
+  resource or its whole file name; `*` also matches `/` and dotfiles, so
+  `anat/*` matches only a top-level `anat/` and `*/anat/*` one at any depth.
+  `--grep REGEX` searches the path. Both repeat. The matches are written
+  under their paths in the resource below `--out DIR` (default: the current
+  directory), so a BIDS layout is kept, and each is checked against the
+  server's MD5 when the listing has one; a file that differs is reported as
+  failed and kept, never removed. `--dry-run` lists them with their sizes. A
+  file whose path cannot be written safely below `--out` (on Windows also a
+  name such as `aux.py`, `a:b` or `notes.`), whose path the listing does not
+  give, or that collides with another selected file (including by letter
+  case) is refused and reported; the others still download. An expired
+  login or a server that is down stops the run and reports the rest as not
+  attempted. No match, or any refused or failed file, exits 1. Without
+  `--include`/`--grep`, `--output-file` is still required and the command
+  works as before. The glob option is not called `--file`: until 0.7.0 that
+  was this command's name for `--output-file`.
 
 **Fixes**
 
@@ -52,6 +70,13 @@ All notable changes to this project will be documented in this file.
   `--mapping` now gives the same "already matches" reason as the other
   modes for a subject that has its new label already; it said "same
   label". A label that XNAT lists twice in one project is handled once.
+- Every name xnatctl writes locally from an XNAT value now refuses `CONIN$`
+  and `CONOUT$`, on every platform, as it already refused `CON` and `NUL`:
+  the session, scan and resource names that `session download`,
+  `scan download` and `project transfer` use for directories and files,
+  `--name` on `session download` and `scan download`, and the exam upload's
+  misc label. A reserved name followed by spaces and an extension, such as
+  `nul .txt`, is refused too. Windows reserves all of these for devices.
 - `project transfer` now continues when the destination answers 409 to
   creating a scan that already exists, as intended. The handler for that case
   caught an exception the client never raises, so the 409 failed the scan's
