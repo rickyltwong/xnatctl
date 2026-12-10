@@ -767,10 +767,9 @@ def test_notice_suppressed_when_config_update_check_false(
 ) -> None:
     monkeypatch.setattr(cli_main, "_stderr_is_tty", lambda: True)
     _seed_cache(isolate_cache, latest="999.0.0")
-    monkeypatch.setattr(upgrade_mod, "detect_upgrade_method", _pip_method)
 
     with config_seam(_config(update_check_enabled=False)):
-        result = runner.invoke(cli, ["upgrade"])
+        result = runner.invoke(cli, ["config", "show"])
 
     assert result.exit_code == 0
     assert "xnatctl release is available" not in result.stderr
@@ -784,11 +783,40 @@ def test_notice_shown_when_config_update_check_true(
 ) -> None:
     monkeypatch.setattr(cli_main, "_stderr_is_tty", lambda: True)
     _seed_cache(isolate_cache, latest="999.0.0")
-    monkeypatch.setattr(upgrade_mod, "detect_upgrade_method", _pip_method)
 
     with config_seam(_config(update_check_enabled=True)):
-        result = runner.invoke(cli, ["upgrade"])
+        result = runner.invoke(cli, ["config", "show"])
 
     assert result.exit_code == 0
     assert "xnatctl release is available" in result.stderr
     assert "xnatctl upgrade" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["upgrade", "--yes"], ["upgrade"], ["upgrade", "--check"]],
+    ids=["yes", "dry-run", "check"],
+)
+def test_upgrade_never_prints_the_update_notice(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    notify_path_reachable: None,
+    isolate_cache: Path,
+    args: list[str],
+) -> None:
+    # The process running `upgrade` is the old version even after a
+    # successful upgrade, so the notice would name the version just replaced.
+    class _Completed:
+        returncode = 0
+
+    monkeypatch.setattr(cli_main, "_stderr_is_tty", lambda: True)
+    _seed_cache(isolate_cache, latest="999.0.0")
+    monkeypatch.setattr(upgrade_mod, "detect_upgrade_method", _pip_method)
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", lambda *a, **k: _Completed())
+    monkeypatch.setattr(update_check, "fetch_latest_version", lambda timeout=10.0: "999.0.0")
+
+    with config_seam(_config(update_check_enabled=True)):
+        result = runner.invoke(cli, args)
+
+    assert result.exit_code == 0
+    assert "xnatctl release is available" not in result.stderr
