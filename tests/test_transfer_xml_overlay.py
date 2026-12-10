@@ -10,7 +10,7 @@ _SAMPLE_XML = """\
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xsi:schemaLocation="http://nrg.wustl.edu/xnat https://src.example.org/schemas/xnat/xnat.xsd"
     ID="XNAT_E001" label="EXP001" project="SRC"
-    session_type="Guimond, Synthia^Development"
+    session_type="Doe, Jane^Development"
     modality="MR" UID="1.2.3.4.5">
   <!-- hidden_fields[internal_db_ref] -->
   <xnat:subject_ID>XNAT_S001</xnat:subject_ID>
@@ -89,7 +89,7 @@ class TestRewriteExperimentXml:
     def test_preserves_session_type(self) -> None:
         cleaned = rewrite_experiment_xml(_SAMPLE_XML)
         root = ET.fromstring(cleaned)
-        assert root.attrib.get("session_type") == "Guimond, Synthia^Development"
+        assert root.attrib.get("session_type") == "Doe, Jane^Development"
 
     def test_preserves_scan_quality(self) -> None:
         cleaned = rewrite_experiment_xml(_SAMPLE_XML)
