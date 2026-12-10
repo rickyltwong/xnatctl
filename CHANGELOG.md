@@ -70,9 +70,13 @@ All notable changes to this project will be documented in this file.
   `--mapping` now gives the same "already matches" reason as the other
   modes for a subject that has its new label already; it said "same
   label". A label that XNAT lists twice in one project is handled once.
-- `session download` and `scan download` refuse a session ID of `CONIN$` or
-  `CONOUT$` as the output directory name, on every platform, as they already
-  refused `CON` and `NUL`. Windows reserves both names for the console.
+- Every name xnatctl writes locally from an XNAT value now refuses `CONIN$`
+  and `CONOUT$`, on every platform, as it already refused `CON` and `NUL`:
+  the session, scan and resource names that `session download`,
+  `scan download` and `project transfer` use for directories and files,
+  `--name` on `session download` and `scan download`, and the exam upload's
+  misc label. A reserved name followed by spaces and an extension, such as
+  `nul .txt`, is refused too. Windows reserves all of these for devices.
 - `project transfer` now continues when the destination answers 409 to
   creating a scan that already exists, as intended. The handler for that case
   caught an exception the client never raises, so the 409 failed the scan's

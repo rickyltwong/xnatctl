@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
@@ -289,7 +290,7 @@ def _path_problem(path: str) -> str | None:
         return "contains a backslash"
     if any(not s.strip() or not s.strip(".") for s in segments):
         return "has an empty segment, or one made only of dots or whitespace ('..', '...', ' ')"
-    if any(ch < "\x20" or ch == "\x7f" for ch in path):
+    if any(unicodedata.category(ch) == "Cc" for ch in path):
         return "contains a control character (a newline or NUL, for example)"
     if os.name == "nt":
         return _windows_problem(segments)
