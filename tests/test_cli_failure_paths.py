@@ -13,6 +13,7 @@ from conftest import authenticated_seams, make_authenticated_context
 from xnatctl.cli.main import cli
 from xnatctl.core.exceptions import DownloadError, NetworkError
 from xnatctl.models.progress import TransferSummary
+from xnatctl.services.subjects import SubjectService
 
 runner = CliRunner()
 
@@ -133,13 +134,18 @@ class TestScanDownloadFailureSummary:
 class TestSubjectRenameFailurePaths:
     def test_a_rejected_rename_is_reported_as_skipped(self, tmp_path: Path) -> None:
         ctx, client = make_authenticated_context()
-        svc_cls = MagicMock()
-        svc_cls.return_value.list_rows.return_value = [{"ID": "S1", "label": "SUB001_v1"}]
-        svc_cls.return_value.rename_raw.return_value = MagicMock(status_code=409)
         mapping = tmp_path / "mapping.json"
         mapping.write_text(json.dumps({"SUB001_v1": "SUB001"}))
 
-        with authenticated_seams(ctx, client), patch("xnatctl.cli.subject.SubjectService", svc_cls):
+        with (
+            authenticated_seams(ctx, client),
+            patch.object(
+                SubjectService, "list_rows", return_value=[{"ID": "S1", "label": "SUB001_v1"}]
+            ),
+            patch.object(
+                SubjectService, "rename_raw", return_value=MagicMock(status_code=409)
+            ) as rename_raw,
+        ):
             result = runner.invoke(
                 cli, ["subject", "rename", "-P", "TESTPROJ", "--mapping", str(mapping)]
             )
@@ -147,23 +153,26 @@ class TestSubjectRenameFailurePaths:
         assert result.exit_code == 0
         assert "Skipped (1):\n  SUB001_v1: failed: 409" in result.stdout
         assert "Renamed: 0, Merged: 0, Skipped: 1" in result.output
-        svc_cls.return_value.rename_raw.assert_called_once_with("TESTPROJ", "SUB001_v1", "SUB001")
+        rename_raw.assert_called_once_with("TESTPROJ", "SUB001_v1", "SUB001")
 
     @pytest.mark.usefixtures("clean_root")
     def test_a_failed_merge_reaches_only_the_diagnostics_file(self, tmp_path: Path) -> None:
         ctx, client = make_authenticated_context()
-        svc_cls = MagicMock()
-        svc_cls.return_value.list_rows.return_value = [
-            {"ID": "S1", "label": "SUB001_v1"},
-            {"ID": "S2", "label": "SUB001"},
-        ]
-        svc_cls.return_value.merge_subjects.side_effect = RuntimeError("reassignment not verified")
+        rows = [{"ID": "S1", "label": "SUB001_v1"}, {"ID": "S2", "label": "SUB001"}]
         log_file = tmp_path / "diag.jsonl"
         # pytest's capture handlers on the root logger would stop setup_logging from
         # adding the console handler, and the Traceback check below needs that handler.
         logging.getLogger().handlers = []
 
-        with authenticated_seams(ctx, client), patch("xnatctl.cli.subject.SubjectService", svc_cls):
+        with (
+            authenticated_seams(ctx, client),
+            patch.object(SubjectService, "list_rows", return_value=rows),
+            patch.object(
+                SubjectService,
+                "merge_subjects",
+                side_effect=RuntimeError("reassignment not verified"),
+            ),
+        ):
             result = runner.invoke(
                 cli,
                 [

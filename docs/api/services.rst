@@ -237,6 +237,20 @@ Manage subjects (participants) within projects.
    :undoc-members:
    :show-inheritance:
 
+``SubjectService.rename_run`` returns the engine behind ``subject rename``,
+``rename_batch`` and ``rename_pattern``. It is Provisional:
+
+.. autoclass:: xnatctl.services.subjects.SubjectRenameRun
+   :members: apply, summary
+
+.. autoclass:: xnatctl.services.subjects.SubjectRenameOutcome
+   :members:
+
+.. autofunction:: xnatctl.services.subjects.plan_pattern_renames
+
+.. autodata:: xnatctl.services.subjects.RenameRule
+   :annotation:
+
 Sessions Service
 ----------------
 
