@@ -29,6 +29,9 @@ child, since it touches no server, reads no config, and therefore has no
 way to have read an opt-out from in the first place -- a detached PyPI fetch
 firing behind a plain `xnatctl completion bash` would be a surprising side
 effect for a command that does nothing else network-shaped.
+
+``upgrade`` loads a config but is skipped too: its process is the version
+it may have just replaced, so the notice would name that old version.
 """
 
 from __future__ import annotations

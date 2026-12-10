@@ -161,17 +161,15 @@ class _HierarchyMixin(_ExecutorAttrs):
             f"/subjects/{quote_path_segment(dest_subject)}"
             f"/experiments/{quote_path_segment(dest_experiment_label)}"
         )
-        logger.debug(
-            "XML overlay PUT %s (payload %d bytes):\n%s",
-            dest_path,
-            len(cleaned_xml),
-            cleaned_xml[:2000],
-        )
+        payload = cleaned_xml.encode("utf-8")
+        # Size only: the XML carries participant metadata, and debug output
+        # reaches -v and --log-file.
+        logger.debug("XML overlay PUT %s (payload %d bytes)", dest_path, len(payload))
 
         # A refused PUT propagates; scan_pipeline_finalize logs it with the traceback.
         self.dest.put(
             dest_path,
-            data=cleaned_xml.encode("utf-8"),
+            data=payload,
             headers={"Content-Type": "text/xml"},
         )
 

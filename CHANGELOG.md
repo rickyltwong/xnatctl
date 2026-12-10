@@ -17,6 +17,15 @@ All notable changes to this project will be documented in this file.
   `scans.zip`. It printed `scans_X.zip`, a file that does not exist.
 - `session upload-dicom` with an empty `--host` names the option in its error.
   The message said `--dicom-host`, which does not exist.
+- `upgrade` no longer ends with "A new xnatctl release is available". The
+  process running `upgrade` is the old version, so the notice named the
+  version it had just replaced.
+- `project transfer -v` and `--log-file` no longer log the first 2000
+  characters of each experiment's XML, which can hold participant metadata.
+  The debug line now gives only the destination path and the payload size.
+- `event actions --help` no longer mentions an `--action-key` option, which
+  does not exist. The values it lists go in a subscription's `action-key`
+  field.
 
 ## 0.8.0 - 2026-12-07
 

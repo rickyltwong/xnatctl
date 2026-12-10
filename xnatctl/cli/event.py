@@ -227,7 +227,7 @@ def event_disable(ctx: Context, subscription_id: int, dry_run: bool) -> None:
 @handle_errors
 @require_auth
 def event_actions(ctx: Context) -> None:
-    """List available Event Service actions (valid `--action-key` values).
+    """List available Event Service actions (valid ``action-key`` values).
 
     \b
     Example:
