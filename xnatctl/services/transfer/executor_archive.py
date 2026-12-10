@@ -13,8 +13,6 @@ import logging
 import time
 from typing import Any
 
-import httpx
-
 from xnatctl.core.logging import FILE_ONLY_ATTR
 from xnatctl.core.validation import quote_prearchive_segment as _quote_path_segment
 from xnatctl.services.transfer.executor_base import _ExecutorAttrs
@@ -210,16 +208,6 @@ class _ArchiveMixin(_ExecutorAttrs):
                 experiment_label=experiment_label,
                 overwrite=overwrite,
             )
-        except httpx.HTTPStatusError as exc:
-            body = exc.response.text[:500] if exc.response else ""
-            logger.error(
-                "%s for %s: %s — response: %s",
-                error_prefix,
-                experiment_label,
-                exc,
-                body or "(no response body)",
-            )
-            raise
         except Exception:
             logger.error(
                 "%s for %s",

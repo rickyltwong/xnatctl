@@ -54,7 +54,7 @@ def _upload_dicom_store(
             ).emit()
 
     if not dicom_host:
-        message = "DICOM C-STORE requires --dicom-host or XNAT_DICOM_HOST environment variable"
+        message = "DICOM C-STORE requires --host or XNAT_DICOM_HOST environment variable"
         _emit_preflight_json(message)
         print_error(message)
         raise SystemExit(1)
