@@ -47,6 +47,7 @@ import tempfile
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -269,20 +270,30 @@ def _sha256_of(path: Path) -> str:
 
 def _extract_binary(archive: Path, os_name: str, dest_dir: Path) -> Path:
     binary_name = "xnatctl.exe" if os_name == "windows" else "xnatctl"
-    if os_name == "windows":
-        with zipfile.ZipFile(archive) as zf:
-            zf.extract(binary_name, dest_dir)
-    else:
-        with tarfile.open(archive, "r:gz") as tf:
-            # The 3.12 "data" extraction filter, applied via the officially
-            # documented backward-compatible attribute (not the extract()
-            # `filter=` kwarg, which only accepts a string from 3.12 --
-            # target is py311+): strips absolute paths/symlink escapes from
-            # a tarball this code does not control the contents of.
-            tf.extraction_filter = getattr(tarfile, "data_filter", None)
-            tf.extract(binary_name, dest_dir)
+    try:
+        if os_name == "windows":
+            with zipfile.ZipFile(archive) as zf:
+                zf.extract(binary_name, dest_dir)
+        else:
+            with tarfile.open(archive, "r:gz") as tf:
+                # The 3.12 "data" extraction filter, applied via the officially
+                # documented backward-compatible attribute (not the extract()
+                # `filter=` kwarg, which only accepts a string from 3.12 --
+                # target is py311+): strips absolute paths/symlink escapes from
+                # a tarball this code does not control the contents of.
+                tf.extraction_filter = getattr(tarfile, "data_filter", None)
+                tf.extract(binary_name, dest_dir)
+    except KeyError as e:
+        # zipfile and tarfile both raise KeyError for a missing member.
+        raise UpgradeError(f"Downloaded archive did not contain {binary_name!r}") from e
+    except (tarfile.TarError, zipfile.BadZipFile, EOFError, zlib.error, OSError) as e:
+        # A corrupt or truncated archive (gzip errors are OSError), a member
+        # the data filter refuses, or a failed write to dest_dir.
+        raise UpgradeError(f"Could not extract the downloaded archive: {e}") from e
     extracted = dest_dir / binary_name
-    if not extracted.exists():
+    # A member can extract as a directory, or as a link whose target is not in
+    # the archive.
+    if not extracted.is_file():
         raise UpgradeError(f"Downloaded archive did not contain {binary_name!r}")
     return extracted
 

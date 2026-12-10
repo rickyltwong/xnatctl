@@ -410,6 +410,75 @@ def _build_release_archive(
     return archive_path, checksum_path
 
 
+@pytest.mark.parametrize("os_name", ["windows", "linux"])
+def test_extract_binary_reports_an_archive_without_the_binary(tmp_path: Path, os_name: str) -> None:
+    archive = tmp_path / ("release.zip" if os_name == "windows" else "release.tar.gz")
+    if os_name == "windows":
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("README.txt", b"no binary here")
+    else:
+        with tarfile.open(archive, "w:gz") as tf:
+            info = tarfile.TarInfo(name="README.txt")
+            info.size = 14
+            tf.addfile(info, io.BytesIO(b"no binary here"))
+    dest = tmp_path / "out"
+    dest.mkdir()
+
+    with pytest.raises(UpgradeError, match="did not contain"):
+        upgrade_mod._extract_binary(archive, os_name, dest)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the archive member is a POSIX symlink")
+def test_extract_binary_reports_a_binary_that_is_a_broken_link(tmp_path: Path) -> None:
+    archive = tmp_path / "release.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        info = tarfile.TarInfo(name="xnatctl")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "not-in-the-archive"
+        tf.addfile(info)
+    dest = tmp_path / "out"
+    dest.mkdir()
+
+    with pytest.raises(UpgradeError, match="did not contain"):
+        upgrade_mod._extract_binary(archive, "linux", dest)
+
+
+def test_extract_binary_reports_a_binary_that_is_a_directory(tmp_path: Path) -> None:
+    archive = tmp_path / "release.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        info = tarfile.TarInfo(name="xnatctl")
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        tf.addfile(info)
+    dest = tmp_path / "out"
+    dest.mkdir()
+
+    with pytest.raises(UpgradeError, match="did not contain"):
+        upgrade_mod._extract_binary(archive, "linux", dest)
+
+
+@pytest.mark.parametrize("os_name", ["windows", "linux"])
+def test_extract_binary_reports_a_corrupt_archive(tmp_path: Path, os_name: str) -> None:
+    archive = tmp_path / ("release.zip" if os_name == "windows" else "release.tar.gz")
+    archive.write_bytes(b"not an archive")
+    dest = tmp_path / "out"
+    dest.mkdir()
+
+    with pytest.raises(UpgradeError, match="Could not extract"):
+        upgrade_mod._extract_binary(archive, os_name, dest)
+
+
+def test_extract_binary_reports_a_truncated_archive(tmp_path: Path) -> None:
+    whole, _ = _build_release_archive(tmp_path, "linux", "x86_64", content=os.urandom(64 * 1024))
+    archive = tmp_path / "truncated.tar.gz"
+    archive.write_bytes(whole.read_bytes()[: whole.stat().st_size // 2])
+    dest = tmp_path / "out"
+    dest.mkdir()
+
+    with pytest.raises(UpgradeError, match="Could not extract"):
+        upgrade_mod._extract_binary(archive, "linux", dest)
+
+
 def _fake_download(src_archive: Path, src_checksum: Path) -> Any:
     def download(url: str, dest: Path) -> None:
         shutil.copy2(src_checksum if url.endswith(".sha256") else src_archive, dest)

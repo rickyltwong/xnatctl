@@ -15,9 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import httpx
-
 from xnatctl.core.cancellation import cancellable_pool
+from xnatctl.core.exceptions import ClientRequestError
 from xnatctl.core.logging import FILE_ONLY_ATTR
 from xnatctl.core.validation import (
     check_no_casefold_collision,
@@ -471,8 +470,8 @@ class ScanTransfer:
                 scan_type=scan_type,
                 xsi_type=scan_xsi,
             )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 409:
+        except ClientRequestError as exc:
+            if exc.status_code == 409:
                 logger.debug(
                     "Scan %s already exists on destination, continuing",
                     scan_id,

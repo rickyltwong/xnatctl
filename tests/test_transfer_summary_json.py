@@ -247,6 +247,33 @@ class TestSessionUploadDicomJson:
         assert payload["dry_run"] is True
         assert payload["host"] == "xnat.example.org"
 
+    def test_an_empty_host_names_the_host_option(self, tmp_path: Path) -> None:
+        ctx, mock_client = make_authenticated_context()
+        source_dir = tmp_path / "dicoms"
+        source_dir.mkdir()
+
+        with authenticated_seams(ctx, mock_client):
+            result = runner.invoke(
+                cli,
+                [
+                    "session",
+                    "upload-dicom",
+                    str(source_dir),
+                    "--host",
+                    "",
+                    "--called-aet",
+                    "XNAT",
+                    "-o",
+                    "json",
+                ],
+            )
+
+        assert result.exit_code != 0
+        error = TransferSummary.model_validate(json.loads(result.stdout)).items[0].error or ""
+        assert "--host" in error
+        assert "XNAT_DICOM_HOST" in error
+        assert "--dicom-host" not in error
+
 
 class TestScanDownloadJson:
     def test_dry_run_emits_a_plan(self, tmp_path: Path) -> None:

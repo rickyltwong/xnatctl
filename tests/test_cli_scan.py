@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -955,6 +956,54 @@ class TestScanDownload:
 
         assert result.exit_code == 0
         assert "Downloaded" in result.output
+
+    def test_scan_download_keep_zips_names_the_zip_it_kept(
+        self, runner: CliRunner, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ctx, mock_client = make_authenticated_context()
+        mock_summary = DownloadSummary(
+            success=True,
+            total=1,
+            succeeded=1,
+            failed=0,
+            duration=2.5,
+            total_files=10,
+            total_size_mb=15.0,
+            output_path="XNAT_E00001",
+            session_id="XNAT_E00001",
+        )
+        # A short relative --out keeps the message on one line.
+        monkeypatch.chdir(tmp_path)
+
+        with (
+            authenticated_seams(ctx, mock_client),
+            patch("xnatctl.services.downloads.DownloadService") as mock_dl_cls,
+        ):
+            mock_dl_cls.return_value.download_scans.return_value = mock_summary
+            result = runner.invoke(
+                cli,
+                [
+                    "scan",
+                    "download",
+                    "-E",
+                    "XNAT_E00001",
+                    "--scans",
+                    "1",
+                    "-r",
+                    "DICOM",
+                    "--extract",
+                    "--keep-zips",
+                    "--out",
+                    ".",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        download_kwargs = mock_dl_cls.return_value.download_scans.call_args.kwargs
+        assert download_kwargs["zip_filename"] == "scans.zip"
+        output = " ".join(result.output.split())
+        assert f"(kept {Path('XNAT_E00001') / 'scans.zip'})" in output
+        assert "scans_DICOM.zip" not in output
 
     def test_scan_download_verify_clean_exits_zero(self, runner: CliRunner, tmp_path) -> None:
         ctx, mock_client = make_authenticated_context()

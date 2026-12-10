@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from xnatctl.core.exceptions import ClientRequestError
 from xnatctl.models.transfer import TransferConfig
 from xnatctl.services.transfer.discovery import ChangeType, DiscoveredEntity
 from xnatctl.services.transfer.executor import TransferExecutor
@@ -237,6 +238,58 @@ class TestTwoPhaseTransferScans:
         )
         scan_transfer.executor.download_resource.assert_called_once()
         scan_transfer.executor.upload_resource.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("status_code", "uploads", "errors"),
+        [(409, 1, []), (400, 0, ["HTTP 400 on PUT"])],
+        ids=["409-already-exists-continues", "400-fails-the-scan"],
+    )
+    def test_scan_shell_put_tolerates_only_an_existing_scan(
+        self,
+        scan_transfer: ScanTransfer,
+        status_code: int,
+        uploads: int,
+        errors: list[str],
+    ) -> None:
+        exp = DiscoveredEntity(
+            local_id="XNAT_E001",
+            local_label="EXP001",
+            change_type=ChangeType.NEW,
+            xsi_type="xnat:mrSessionData",
+        )
+        subject = DiscoveredEntity(
+            local_id="XNAT_S001",
+            local_label="SUB001",
+            change_type=ChangeType.NEW,
+        )
+        scan_transfer.executor.discover_scan_resources = MagicMock(
+            return_value=[{"label": "NII", "format": "NIFTI", "file_count": "1"}]
+        )
+        scan_transfer.executor.create_scan = MagicMock(
+            side_effect=ClientRequestError(status_code, "PUT", "/data/projects/DST/scans/1", "")
+        )
+        scan_transfer.executor.download_resource = MagicMock(
+            return_value=(Path("/tmp/1_NII_flat.zip"), 100)
+        )
+        scan_transfer.executor.upload_resource = MagicMock()
+        result = TransferResult()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            scan_transfer.transfer_scans(
+                [{"ID": "1", "type": "T1w"}],
+                exp,
+                "DST",
+                subject,
+                Path(tmpdir),
+                result,
+                dicom_only=False,
+                create_missing_scans=True,
+            )
+
+        assert scan_transfer.executor.upload_resource.call_count == uploads
+        assert len(result.errors) == len(errors)
+        for recorded, expected in zip(result.errors, errors, strict=True):
+            assert expected in recorded
 
     def test_non_dicom_only_skips_dicom_format_secondary_resource(
         self,

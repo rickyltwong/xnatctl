@@ -239,7 +239,6 @@ def scan_download(
             download_succeeded=download_succeeded,
             unzip=unzip,
             cleanup=cleanup,
-            resource=resource,
         )
 
     if not summary.success:
@@ -443,7 +442,6 @@ def _print_scan_download_result(
     download_succeeded: bool,
     unzip: bool,
     cleanup: bool,
-    resource: tuple[str, ...],
 ) -> None:
     if not summary.success:
         if download_succeeded:
@@ -455,11 +453,8 @@ def _print_scan_download_result(
         return
 
     if unzip and not cleanup:
-        if len(resource) > 1:
-            kept_zip_suffix = f" (kept {len(resource)} ZIP files)"
-        else:
-            zip_name = f"scans_{resource[0]}.zip" if resource else "scans.zip"
-            kept_zip_suffix = f" (kept {request.session_output / zip_name})"
+        # scan_download always passes zip_filename="scans.zip", resource or not.
+        kept_zip_suffix = f" (kept {request.session_output / 'scans.zip'})"
     else:
         kept_zip_suffix = ""
     print_success(
