@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+**Features**
+
+- `resource download` can download selected files instead of the whole
+  resource as one ZIP. `--include GLOB` matches a file's path in the resource
+  or its file name, `--grep REGEX` searches the path, and both repeat. The
+  matches are written under their paths in the resource below `--out DIR`
+  (default: the current directory), so a BIDS layout is kept, and
+  `--dry-run` lists them with their sizes. No match exits 1. Without
+  `--include`/`--grep`, `--output-file` is still required and the command
+  works as before. The glob option is not called `--file`: until 0.7.0 that
+  was this command's name for `--output-file`.
+
 **Fixes**
 
 - `project transfer` now continues when the destination answers 409 to

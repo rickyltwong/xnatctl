@@ -668,7 +668,7 @@ subjects, sessions, or scans. Resources are labeled containers (e.g.,
 - ``resource list`` -- List resources at project, subject, session, or scan level
 - ``resource show`` -- Display resource details and file listing
 - ``resource upload`` -- Upload a file or directory to a resource
-- ``resource download`` -- Download a resource as a ZIP archive
+- ``resource download`` -- Download a resource as a ZIP archive, or selected files from it
 - ``resource refresh`` -- Refresh a single resource catalog by archive URI
 
 The scope is chosen by what you pass: ``-P`` alone targets the project,
@@ -692,6 +692,20 @@ how shared templates or QC outputs are stored:
    $ xnatctl resource download XNAT_E00001 DICOM --output-file ./dicom.zip
    $ xnatctl resource download -P MYPROJ TEMPLATEFLOW --output-file ./tf.zip
    $ xnatctl resource download -P MYPROJ -S SUB001 QC --output-file ./qc.zip
+
+To download only some files of a resource, select them with ``--include GLOB``
+or ``--grep REGEX`` instead of passing ``--output-file``. Both repeat, and a
+file is downloaded when any of them matches. A glob matches the file's path in
+the resource or its file name; a regex is searched in the path. Each match is
+written under its path in the resource below ``--out`` (default: the current
+directory), so a BIDS layout is kept. ``--dry-run`` lists the matches and their
+sizes without downloading. If nothing matches, the command exits 1.
+
+.. code-block:: console
+
+   $ xnatctl resource download XNAT_E00001 BIDS --include '*neuromel*' --out ./bids
+   $ xnatctl resource download XNAT_E00001 BIDS --include '*_T1w.nii.gz' --include '*_T1w.json' --out ./bids
+   $ xnatctl resource download XNAT_E00001 BIDS --grep 'neuromel|T1w' --dry-run
 
 .. note::
 

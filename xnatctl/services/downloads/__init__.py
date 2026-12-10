@@ -9,6 +9,12 @@ from __future__ import annotations
 
 from ..resources import ResourceService as ResourceService
 from ..sessions import SessionService as SessionService
+from .resource_files import (
+    FileDownloadResult,
+    SelectedFile,
+    _ResourceFilesDownloadMixin,
+    select_resource_files,
+)
 from .resource_scan import _ResourceScanDownloadMixin
 from .session import DownloadOutcome, ScanResult, _SessionDownloadMixin
 from .shared import _safe_output_path as _safe_output_path
@@ -18,8 +24,11 @@ from .verification import _VerificationMixin
 __all__ = [
     "DownloadOutcome",
     "DownloadService",
+    "FileDownloadResult",
     "ScanResult",
+    "SelectedFile",
     "StreamedFile",
+    "select_resource_files",
     "stream_to_file",
 ]
 
@@ -27,6 +36,7 @@ __all__ = [
 class DownloadService(
     _SessionDownloadMixin,
     _ResourceScanDownloadMixin,
+    _ResourceFilesDownloadMixin,
     _VerificationMixin,
 ):
     """Service for XNAT download operations."""
