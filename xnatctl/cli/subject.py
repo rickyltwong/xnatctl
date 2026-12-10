@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
-from dataclasses import dataclass, field
-from typing import Any
 
 import click
 
@@ -26,7 +23,6 @@ from xnatctl.cli.common import (
 )
 from xnatctl.core.exceptions import (
     ConfigurationError,
-    InvalidIdentifierError,
     ResourceNotFoundError,
     XNATCtlError,
 )
@@ -36,43 +32,24 @@ from xnatctl.core.validation import (
     validate_project_id,
     validate_regex_pattern,
     validate_subject_id,
-    validate_xnat_label,
 )
 from xnatctl.models.hierarchy import SubjectRef
 from xnatctl.services.experiment_history import UnconfirmedChangeError
 from xnatctl.services.hierarchy import HierarchyService
-from xnatctl.services.subjects import SubjectService
+from xnatctl.services.subjects import (
+    RenameRule,
+    SubjectRenameRun,
+    SubjectService,
+    plan_pattern_renames,
+)
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class _RenameRule:
-    project: str
-    match: str
-    to: str
-    description: str | None = None
 
 
 def _targets_field(expr: str | None, field: str) -> bool:
     if not expr:
         return False
     return expr.split(":", 1)[0].strip() == field
-
-
-def _apply_template(*, template: str, project: str, groups: tuple[str | None, ...]) -> str:
-    target = template.replace("{project}", project)
-    for i, g in enumerate(groups, start=1):
-        target = target.replace(f"{{{i}}}", g or "")
-    return target
-
-
-def _validate_rename_target(target: str) -> str | None:
-    try:
-        validate_xnat_label(target, "subject label")
-    except InvalidIdentifierError as e:
-        return str(e)
-    return None
 
 
 def _projects_in_patterns_file(path: str) -> set[str]:
@@ -96,9 +73,7 @@ def _projects_in_patterns_file(path: str) -> set[str]:
     return projects
 
 
-def _load_patterns_file(
-    *, path: str, project: str
-) -> list[tuple[re.Pattern[str], str, str | None]]:
+def _load_patterns_file(*, path: str, project: str) -> list[RenameRule]:
     with open(path) as f:
         data = json.load(f)
 
@@ -106,22 +81,16 @@ def _load_patterns_file(
     if not isinstance(patterns, list):
         raise ValueError("patterns file must contain a top-level 'patterns' list")
 
-    compiled: list[tuple[re.Pattern[str], str, str | None]] = []
+    compiled: list[RenameRule] = []
     for raw in patterns:
         if not isinstance(raw, dict):
             continue
-        rule = _RenameRule(
-            project=str(raw.get("project", "")),
-            match=str(raw.get("match", "")),
-            to=str(raw.get("to", "")),
-            description=raw.get("description"),
-        )
-        if not rule.project or not rule.match or not rule.to:
+        rule_project = str(raw.get("project", ""))
+        match = str(raw.get("match", ""))
+        to = str(raw.get("to", ""))
+        if not rule_project or not match or not to or rule_project != project:
             continue
-        if rule.project != project:
-            continue
-        regex = validate_regex_pattern(rule.match)
-        compiled.append((regex, rule.to, rule.description))
+        compiled.append((validate_regex_pattern(match), to, raw.get("description")))
 
     if not compiled:
         raise ValueError(f"no patterns found for project '{project}'")
@@ -153,154 +122,50 @@ def _rename_project(ctx: Context, project: str | None, patterns_file: str | None
     return validate_project_id(require_project_from_context(ctx, project))
 
 
-@dataclass
-class _RenameRun:
-    """One ``subject rename`` run; ``current_labels`` follows the project as subjects change."""
-
-    service: SubjectService
-    project: str
-    dry_run: bool
-    quiet: bool
-    current_labels: set[str]
-    renamed: dict[str, str] = field(default_factory=dict)
-    merged: dict[str, str] = field(default_factory=dict)
-    skipped: list[tuple[str, str]] = field(default_factory=list)
-    failed: list[tuple[str, str]] = field(default_factory=list)
-    stopped: tuple[str, str] | None = None
-
-    def apply(self, label: str, target: str, description: str | None = None) -> None:
-        invalid_reason = _validate_rename_target(target)
-        if invalid_reason is not None:
-            self.skipped.append((label, f"invalid target label: {invalid_reason}"))
-            return
-
-        target_exists = target in self.current_labels
-        if self.dry_run:
-            if target_exists:
-                self.merged[label] = target
-            else:
-                self.renamed[label] = target
-            if description and not self.quiet:
-                click.echo(f"  Rule: {description}")
-            return
-
-        if target_exists:
-            self._merge(label, target, description)
-        else:
-            self._rename(label, target, description)
-
-    def _merge(self, label: str, target: str, description: str | None) -> None:
-        try:
-            result = self.service.merge_subjects(
-                project=self.project,
-                source_label=label,
-                target_label=target,
-                dry_run=False,
-            )
-            self.merged[label] = target
-            self.current_labels.discard(label)
-            if not self.quiet:
-                desc = f" ({description})" if description else ""
-                click.echo(
-                    f"  Merged {label} -> {target} ({result['experiments_moved']} experiments){desc}"
-                )
-        except UnconfirmedChangeError as e:
-            self.stopped = (label, str(e))
-            raise
-        except Exception as e:
-            logger.exception(
-                "Merging subject %s into %s failed", label, target, extra={FILE_ONLY_ATTR: True}
-            )
-            self.failed.append((label, f"merge into {target} failed: {e}"))
-
-    def _rename(self, label: str, target: str, description: str | None) -> None:
-        resp = self.service.rename_raw(self.project, label, target)
-        if resp.status_code == 200:
-            self.renamed[label] = target
-            self.current_labels.discard(label)
-            self.current_labels.add(target)
-            if description and not self.quiet:
-                click.echo(f"  Renamed {label} -> {target} ({description})")
-        else:
-            self.skipped.append((label, f"failed: {resp.status_code}"))
-
-
-def _rename_by_patterns_file(
-    run: _RenameRun, subjects: list[dict[str, Any]], patterns_file: str
+def _apply(
+    run: SubjectRenameRun, label: str, target: object, description: str | None, quiet: bool
 ) -> None:
+    outcome = run.apply(label, target)
+    if quiet or outcome.action not in ("renamed", "merged"):
+        return
+    if run.dry_run:
+        if description:
+            click.echo(f"  Rule: {description}")
+    elif outcome.action == "merged":
+        desc = f" ({description})" if description else ""
+        click.echo(f"  Merged {label} -> {target} ({outcome.experiments_moved} experiments){desc}")
+    elif description:
+        click.echo(f"  Renamed {label} -> {target} ({description})")
+
+
+def _rename_by_patterns_file(run: SubjectRenameRun, patterns_file: str, quiet: bool) -> None:
     try:
         rules = _load_patterns_file(path=patterns_file, project=run.project)
     except (OSError, json.JSONDecodeError, ValueError, ConfigurationError) as e:
         print_error(f"Failed to load patterns file: {e}")
         raise SystemExit(1) from e
 
-    for subj in subjects:
-        label = subj.get("label")
-        if not isinstance(label, str) or not label:
-            continue
-        if label not in run.current_labels:
-            continue
-
-        match = None
-        matched_to = None
-        matched_desc = None
-        for regex, to_tmpl, desc in rules:
-            m = regex.fullmatch(label)
-            if m:
-                match = m
-                matched_to = to_tmpl
-                matched_desc = desc
-                break
-
-        if not match or not matched_to:
-            continue
-
-        target = _apply_template(template=matched_to, project=run.project, groups=match.groups())
-        if target == label:
-            run.skipped.append((label, "already matches"))
-            continue
-        run.apply(label, target, matched_desc)
+    for label, target, description in plan_pattern_renames(run.subject_labels, rules, run.project):
+        _apply(run, label, target, description, quiet)
 
 
-def _rename_by_mapping(run: _RenameRun, mapping: str) -> None:
+def _rename_by_mapping(run: SubjectRenameRun, mapping: str, quiet: bool) -> None:
     with open(mapping) as f:
         rename_map = json.load(f)
 
     for old_label, new_label in rename_map.items():
-        if old_label not in run.current_labels:
-            run.skipped.append((old_label, "not found"))
-            continue
-
-        if old_label == new_label:
-            run.skipped.append((old_label, "same label"))
-            continue
-
-        if not isinstance(new_label, str):
-            run.skipped.append((old_label, "invalid target label: must be a string"))
-            continue
-
-        run.apply(old_label, new_label)
+        _apply(run, old_label, new_label, None, quiet)
 
 
-def _rename_by_pattern(
-    run: _RenameRun, subjects: list[dict[str, Any]], pattern: str, to_template: str
-) -> None:
+def _rename_by_pattern(run: SubjectRenameRun, pattern: str, to_template: str, quiet: bool) -> None:
     regex = validate_regex_pattern(pattern)
-
-    for subj in subjects:
-        label = subj["label"]
-        match = regex.fullmatch(label)
-        if not match:
-            continue
-
-        target = _apply_template(template=to_template, project=run.project, groups=match.groups())
-        if target == label:
-            run.skipped.append((label, "already matches"))
-            continue
-        run.apply(label, target)
+    for label, target, _ in plan_pattern_renames(
+        run.subject_labels, [(regex, to_template, None)], run.project
+    ):
+        _apply(run, label, target, None, quiet)
 
 
-def _print_rename_report(run: _RenameRun) -> None:
+def _print_rename_report(run: SubjectRenameRun) -> None:
     prefix = "[DRY-RUN] " if run.dry_run else ""
 
     if run.renamed:
@@ -331,7 +196,7 @@ def _print_rename_report(run: _RenameRun) -> None:
         )
 
 
-def _print_failed(run: _RenameRun) -> None:
+def _print_failed(run: SubjectRenameRun) -> None:
     if run.failed:
         click.echo(f"\nFailed ({len(run.failed)}):", err=True)
         for label, reason in run.failed:
@@ -623,22 +488,15 @@ def subject_rename(
         print_error("Must provide --patterns-file, --mapping file, or --pattern with --to template")
         raise SystemExit(1)
 
-    subjects = subject_svc.list_rows(project)
-    run = _RenameRun(
-        service=subject_svc,
-        project=project,
-        dry_run=dry_run,
-        quiet=ctx.quiet,
-        current_labels={s["label"] for s in subjects},
-    )
+    run = subject_svc.rename_run(project, dry_run=dry_run)
 
     try:
         if patterns_file:
-            _rename_by_patterns_file(run, subjects, patterns_file)
+            _rename_by_patterns_file(run, patterns_file, ctx.quiet)
         elif mapping:
-            _rename_by_mapping(run, mapping)
+            _rename_by_mapping(run, mapping, ctx.quiet)
         elif pattern and to_template:
-            _rename_by_pattern(run, subjects, pattern, to_template)
+            _rename_by_pattern(run, pattern, to_template, ctx.quiet)
     except UnconfirmedChangeError:
         pass
     except Exception:

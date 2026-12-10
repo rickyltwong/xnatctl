@@ -1015,7 +1015,7 @@ class TestSubjectRename:
         assert result.exit_code == 0
         assert "Skipped (2)" in result.output
         assert "not found" in result.output
-        assert "same label" in result.output
+        assert "SUB001: already matches" in result.output
 
     def test_rename_pattern_to_template(self, runner: CliRunner) -> None:
         client = _mock_client()
@@ -1293,6 +1293,115 @@ class TestSubjectRename:
 
         assert result.exit_code == 0
         assert "Renamed: 2" in result.output
+
+    def test_rename_patterns_file_reports_each_change_and_the_totals(
+        self, runner: CliRunner, tmp_path
+    ) -> None:
+        client = _mock_client()
+        patterns_file = tmp_path / "patterns.json"
+        patterns_file.write_text(
+            json.dumps(
+                {
+                    "patterns": [
+                        {
+                            "project": "TESTPROJ",
+                            "match": r"^(\w+)_visit\d+$",
+                            "to": "{1}",
+                            "description": "drop visit",
+                        },
+                    ]
+                }
+            )
+        )
+        client.get_json.return_value = {
+            "ResultSet": {
+                "Result": [
+                    {"ID": "XNAT_S001", "label": "SUB001_visit1"},
+                    {"ID": "XNAT_S002", "label": "SUB002_visit1"},
+                    {"ID": "XNAT_S003", "label": "SUB002"},
+                    {"ID": "XNAT_S004", "label": "SUB003"},
+                ]
+            }
+        }
+        client.put.return_value = MagicMock(status_code=200)
+        args = ["subject", "rename", "-P", "TESTPROJ", "--patterns-file", str(patterns_file)]
+
+        for quiet in (False, True):
+            with core_config_seam(_mock_config()):
+                with config_seam(_mock_config()):
+                    with patch("xnatctl.cli.common.XNATClient", return_value=client):
+                        with patch(
+                            "xnatctl.cli.subject.SubjectService.merge_subjects",
+                            return_value={"experiments_moved": 3, "source_deleted": True},
+                        ):
+                            result = runner.invoke(cli, [*args, "-q"] if quiet else args)
+
+            assert result.exit_code == 0
+            assert "Renamed: 1, Merged: 1, Skipped: 0" in result.output
+            per_item = [
+                "  Renamed SUB001_visit1 -> SUB001 (drop visit)",
+                "  Merged SUB002_visit1 -> SUB002 (3 experiments) (drop visit)",
+            ]
+            for line in per_item:
+                assert (line in result.output) is not quiet
+
+    def test_rename_mapping_skips_a_target_that_is_not_a_string(
+        self, runner: CliRunner, tmp_path
+    ) -> None:
+        client = _mock_client()
+        mapping_file = tmp_path / "mapping.json"
+        mapping_file.write_text(json.dumps({"SUB001": 7}))
+        client.get_json.return_value = {
+            "ResultSet": {"Result": [{"ID": "XNAT_S001", "label": "SUB001"}]}
+        }
+
+        with core_config_seam(_mock_config()):
+            with config_seam(_mock_config()):
+                with patch("xnatctl.cli.common.XNATClient", return_value=client):
+                    result = runner.invoke(
+                        cli,
+                        ["subject", "rename", "-P", "TESTPROJ", "--mapping", str(mapping_file)],
+                    )
+
+        assert result.exit_code == 0
+        assert "SUB001: invalid target label: must be a string" in result.output
+        client.put.assert_not_called()
+
+    def test_rename_dry_run_shows_the_merge_a_shared_new_label_causes(
+        self, runner: CliRunner
+    ) -> None:
+        client = _mock_client()
+        client.get_json.return_value = {
+            "ResultSet": {
+                "Result": [
+                    {"ID": "XNAT_S001", "label": "SUB001_visit1"},
+                    {"ID": "XNAT_S002", "label": "SUB001_visit2"},
+                ]
+            }
+        }
+
+        with core_config_seam(_mock_config()):
+            with config_seam(_mock_config()):
+                with patch("xnatctl.cli.common.XNATClient", return_value=client):
+                    result = runner.invoke(
+                        cli,
+                        [
+                            "subject",
+                            "rename",
+                            "-P",
+                            "TESTPROJ",
+                            "--pattern",
+                            r"^(\w+)_visit\d+$",
+                            "--to",
+                            "{1}",
+                            "--dry-run",
+                        ],
+                    )
+
+        assert result.exit_code == 0
+        assert "[DRY-RUN] Renamed (1):\n  SUB001_visit1 -> SUB001" in result.output
+        assert "[DRY-RUN] Merged (1):\n  SUB001_visit2 -> SUB001" in result.output
+        client.put.assert_not_called()
 
     def test_rename_patterns_file_merge_failure_fails_the_run(
         self, runner: CliRunner, tmp_path

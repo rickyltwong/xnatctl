@@ -400,6 +400,14 @@ the format: a top-level ``patterns`` list, each rule carrying ``project``,
 a ``match`` regex, and a ``to`` template where ``{project}`` and ``{1}``,
 ``{2}``, ... expand to the project ID and the regex's capture groups.
 
+``--mapping``, ``--pattern`` and ``--patterns-file`` follow the same rules.
+A regex must match the whole label. A new label that XNAT would refuse is
+skipped. A dry run follows every label the run changes, as the real run
+does: a second subject renamed into a label the first one took is listed
+as a merge, and a subject renamed into a label an earlier rename vacated
+is listed as a rename. ``SubjectService.rename_batch`` and
+``rename_pattern`` in the Python API run the same code.
+
 .. note::
 
    The ``rename`` command supports merging: if the target label already exists,
