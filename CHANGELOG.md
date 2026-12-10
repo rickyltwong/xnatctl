@@ -7,11 +7,17 @@ All notable changes to this project will be documented in this file.
 **Features**
 
 - `resource download` can download selected files instead of the whole
-  resource as one ZIP. `--include GLOB` matches a file's path in the resource
-  or its file name, `--grep REGEX` searches the path, and both repeat. The
-  matches are written under their paths in the resource below `--out DIR`
-  (default: the current directory), so a BIDS layout is kept, and
-  `--dry-run` lists them with their sizes. No match exits 1. Without
+  resource as one ZIP. `--include GLOB` must match a file's whole path in the
+  resource or its whole file name; `*` also matches `/` and dotfiles, so
+  `anat/*` matches only a top-level `anat/` and `*/anat/*` one at any depth.
+  `--grep REGEX` searches the path. Both repeat. The matches are written
+  under their paths in the resource below `--out DIR` (default: the current
+  directory), so a BIDS layout is kept, and each is checked against the
+  server's MD5 when the listing has one. `--dry-run` lists them with their
+  sizes. A file whose path cannot be written safely below `--out`, whose
+  path the listing does not give, or that collides with another selected
+  file (including by letter case) is refused and reported; the others still
+  download. No match, or any refused or failed file, exits 1. Without
   `--include`/`--grep`, `--output-file` is still required and the command
   works as before. The glob option is not called `--file`: until 0.7.0 that
   was this command's name for `--output-file`.

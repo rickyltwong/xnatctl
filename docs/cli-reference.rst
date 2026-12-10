@@ -695,11 +695,15 @@ how shared templates or QC outputs are stored:
 
 To download only some files of a resource, select them with ``--include GLOB``
 or ``--grep REGEX`` instead of passing ``--output-file``. Both repeat, and a
-file is downloaded when any of them matches. A glob matches the file's path in
-the resource or its file name; a regex is searched in the path. Each match is
-written under its path in the resource below ``--out`` (default: the current
-directory), so a BIDS layout is kept. ``--dry-run`` lists the matches and their
-sizes without downloading. If nothing matches, the command exits 1.
+file is downloaded when any of them matches. A glob must match the file's whole
+path in the resource or its whole file name; ``*`` also matches ``/`` and a
+leading dot, so ``anat/*`` matches only a top-level ``anat/`` and ``*/anat/*``
+one at any depth. A regex is searched in the path. Each match is written under
+its path in the resource below ``--out`` (default: the current directory), so a
+BIDS layout is kept, and is checked against the server's MD5 when the listing
+has one. ``--dry-run`` lists the matches and their sizes without downloading.
+If nothing matches, or a file is refused or fails, the command exits 1; see
+:doc:`downloading` for which paths are refused.
 
 .. code-block:: console
 
