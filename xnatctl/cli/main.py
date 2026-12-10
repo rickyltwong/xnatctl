@@ -264,6 +264,12 @@ def _after_command(result: Any, **kwargs: Any) -> None:
     del result, kwargs
     try:
         click_ctx = click.get_current_context(silent=True)
+        # The process running `upgrade` is still the old version after it
+        # replaced the install, so a notice here would name that old version.
+        # The background cache refresh is skipped too: `--check` refreshes
+        # the cache itself, and the next command run refreshes it as usual.
+        if click_ctx is not None and click_ctx.invoked_subcommand == "upgrade":
+            return
         ctx_obj = click_ctx.obj if click_ctx is not None else None
         _maybe_notify_update(ctx_obj)
     except Exception as e:
