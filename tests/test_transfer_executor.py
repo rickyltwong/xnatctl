@@ -1075,7 +1075,7 @@ _SAMPLE_XML = """\
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xsi:schemaLocation="http://nrg.wustl.edu/xnat https://src.example.org/schemas/xnat/xnat.xsd"
     ID="XNAT_E001" label="EXP001" project="SRC"
-    session_type="Guimond, Synthia^Development"
+    session_type="Doe, Jane^Development"
     modality="MR" UID="1.2.3.4.5">
   <!-- hidden_fields[internal_db_ref] -->
   <xnat:subject_ID>XNAT_S001</xnat:subject_ID>
@@ -1182,6 +1182,30 @@ class TestApplyXmlOverlay:
         put_data = dest_client.put.call_args[1]["data"]
         root = ET.fromstring(put_data)
         assert root.attrib["ID"] == "XNAT_E001"
+
+    def test_debug_log_leaves_out_the_experiment_xml(
+        self,
+        executor: TransferExecutor,
+        source_client: MagicMock,
+        dest_client: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # The XML carries participant metadata; -v and --log-file show DEBUG.
+        source_client.get.return_value = make_response(text=_SAMPLE_XML)
+        dest_client.get.return_value = make_response(json_data={"ResultSet": {"Result": []}})
+        dest_client.put.return_value = make_response(text="OK")
+
+        with caplog.at_level("DEBUG", logger="xnatctl.services.transfer"):
+            executor.apply_xml_overlay(
+                source_experiment_id="XNAT_E001",
+                dest_project="DST",
+                dest_subject="SUB001",
+                dest_experiment_label="EXP001",
+            )
+
+        assert "payload" in caplog.text
+        assert "MRSession" not in caplog.text
+        assert "2026-01-01" not in caplog.text
 
 
 class TestListPrearchiveEntries:
