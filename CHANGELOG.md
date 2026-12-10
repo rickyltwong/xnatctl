@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+**Fixes**
+
+- `project transfer` now continues when the destination answers 409 to
+  creating a scan that already exists, as intended. The handler for that case
+  caught an exception the client never raises, so the 409 failed the scan's
+  resources.
+- `upgrade` says the downloaded archive did not contain the xnatctl
+  executable when a release archive lacks it, and that it could not extract
+  an archive that is corrupt. Both showed "Unexpected error".
+- `scan download --extract --keep-zips -r X` names the ZIP it kept,
+  `scans.zip`. It printed `scans_X.zip`, a file that does not exist.
+- `session upload-dicom` with an empty `--host` names the option in its error.
+  The message said `--dicom-host`, which does not exist.
+
 ## 0.8.0 - 2026-12-07
 
 **Breaking**
