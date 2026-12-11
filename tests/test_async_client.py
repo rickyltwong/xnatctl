@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ssl
-import time
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -626,82 +626,64 @@ async def test_from_profile_resolves_params_off_the_loop(monkeypatch: pytest.Mon
     assert client.auto_reauth is True
 
 
+def _loop_answers_during_call() -> tuple[Callable[[], None], list[bool]]:
+    """Build a probe for a blocking call that must run off the event loop.
+
+    Call the probe inside the blocking call. It asks the loop to set an event
+    and waits for it. The loop can only answer while the call runs on another
+    thread; on the loop's own thread the wait times out. The returned list
+    holds one entry per probe: whether the loop answered.
+    """
+    loop = asyncio.get_running_loop()
+    answers: list[bool] = []
+
+    def probe() -> None:
+        answered = threading.Event()
+        loop.call_soon_threadsafe(answered.set)
+        answers.append(answered.wait(timeout=5))
+
+    return probe, answers
+
+
 async def test_from_profile_does_not_block_the_event_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    block_seconds = 0.2
-    tick_interval = 0.01
+    probe, answers = _loop_answers_during_call()
 
-    def slow_resolve(name: str | None = None, *, config_path: object = None) -> dict[str, object]:
-        time.sleep(block_seconds)
+    def blocking_resolve(
+        name: str | None = None, *, config_path: object = None
+    ) -> dict[str, object]:
+        probe()
         return {"base_url": "https://xnat.example.org", "auto_reauth": True}
 
-    monkeypatch.setattr("xnatctl.core.connect.resolve_client_params", slow_resolve)
-
-    ticks = 0
-    stop = False
-
-    async def ticker() -> None:
-        nonlocal ticks
-        while not stop:
-            ticks += 1
-            await asyncio.sleep(tick_interval)
-
-    ticker_task = asyncio.create_task(ticker())
-    await asyncio.sleep(0)
+    monkeypatch.setattr("xnatctl.core.connect.resolve_client_params", blocking_resolve)
 
     await AsyncXNATClient.from_profile("prod")
 
-    stop = True
-    await ticker_task
-
-    expected = block_seconds / tick_interval
-    assert ticks >= expected * 0.5, (
-        f"event loop starved during from_profile(): only {ticks} ticks in "
-        f"~{block_seconds}s (expected ~{expected:.0f})"
-    )
+    assert answers == [True], "from_profile() resolved the profile on the event loop thread"
 
 
 async def test_get_client_builds_default_tls_context_off_the_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    block_seconds = 0.2
-    tick_interval = 0.01
+    probe, answers = _loop_answers_during_call()
 
-    def slow_create_ssl_context(*args: object, **kwargs: object) -> ssl.SSLContext:
-        time.sleep(block_seconds)
+    def blocking_create_ssl_context(*args: object, **kwargs: object) -> ssl.SSLContext:
+        probe()
         return ssl.create_default_context()
 
     monkeypatch.setattr(
-        "xnatctl.core.async_client.httpx.create_ssl_context", slow_create_ssl_context
+        "xnatctl.core.async_client.httpx.create_ssl_context", blocking_create_ssl_context
     )
 
     client = AsyncXNATClient(base_url="https://xnat.example.org")
 
-    ticks = 0
-    stop = False
-
-    async def ticker() -> None:
-        nonlocal ticks
-        while not stop:
-            ticks += 1
-            await asyncio.sleep(tick_interval)
-
-    ticker_task = asyncio.create_task(ticker())
-    await asyncio.sleep(0)
-
     try:
         await client._get_client()
     finally:
-        stop = True
-        await ticker_task
         await client.aclose()
 
-    expected = block_seconds / tick_interval
-    assert ticks >= expected * 0.5, (
-        f"event loop starved while building the default TLS context: only "
-        f"{ticks} ticks in ~{block_seconds}s (expected ~{expected:.0f})"
-    )
+    assert answers == [True], "the default TLS context was built on the event loop thread"
 
 
 async def test_httpx_verify_ca_bundle_takes_precedence_over_disabled_verify_ssl(

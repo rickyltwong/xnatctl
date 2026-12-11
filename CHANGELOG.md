@@ -58,6 +58,13 @@ All notable changes to this project will be documented in this file.
 
 **Fixes**
 
+- CI runs the macOS tests only on pull requests to `main`, pushes to
+  `main`, and a manual run with `-f macos=true`. Hosted macOS runners are
+  often unavailable, and a job that never got one failed the whole run.
+- The two tests that check blocking work stays off the event loop
+  (`from_profile()` and the default TLS context) no longer count timer
+  ticks, which fell short on a slow runner. Each now asks the loop to answer
+  while the blocking call runs, which only works off the loop thread.
 - `subject rename --dry-run` follows each label the run changes, so it
   lists what the real run does:
   - a second subject renamed into the label the first one takes is a
