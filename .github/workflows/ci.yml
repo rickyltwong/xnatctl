@@ -12,6 +12,11 @@ on:
         required: false
         default: false
         type: boolean
+      macos:
+        description: "Also run the macOS tests (they always run on PRs to main and pushes to main)"
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -114,8 +119,6 @@ jobs:
             python-version: "3.12"
           - os: ubuntu-latest
             python-version: "3.13"
-          - os: macos-latest
-            python-version: "3.12"
           - os: windows-latest
             python-version: "3.12"
     runs-on: ${{ matrix.os }}
@@ -151,6 +154,36 @@ jobs:
         with:
           files: ./coverage.xml
           fail_ci_if_error: false
+
+  test-macos:
+    # Hosted macOS runners are often unavailable, and a job that never gets a
+    # runner fails the whole run. So macOS runs only on the release path (PRs
+    # to main, pushes to main) or when a dispatch asks for it with macos=true;
+    # everywhere else it is skipped, which `check` allows.
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'workflow_dispatch' && inputs.macos)
+    timeout-minutes: 15
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --dev
+
+      - name: Run tests
+        run: uv run pytest tests/ -v --tb=short -rs
 
   security:
     # Supply-chain vulnerability scan of the locked runtime deps.
@@ -241,7 +274,7 @@ jobs:
   auto-tag:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [lint, typecheck, test, security, min-deps]
+    needs: [lint, typecheck, test, test-macos, security, min-deps]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
@@ -327,17 +360,19 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [auto-tag, build]
+    needs: [auto-tag, build, test-macos]
     # Two ways in: the normal path (auto-tag just created a stable tag on a
     # main push), or a manual ci.yml dispatch on main with publish=true -- the
     # recovery path for a publish that failed after its tag already existed
     # (auto-tag is skipped on dispatch, hence !cancelled() instead of the
-    # default all-needs-succeeded gate). Same workflow file either way, so
-    # PyPI's single trusted publisher covers both.
+    # default all-needs-succeeded gate). A recovery dispatch that also asks
+    # for macos=true publishes only if the macOS tests pass. Same workflow
+    # file either way, so PyPI's single trusted publisher covers both.
     if: >-
       !cancelled() && needs.build.result == 'success' &&
       ((needs.auto-tag.outputs.created == 'true' && !(contains(needs.auto-tag.outputs.version, 'alpha') || contains(needs.auto-tag.outputs.version, 'beta') || contains(needs.auto-tag.outputs.version, 'rc')))
-      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish))
+      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+      && (!inputs.macos || needs.test-macos.result == 'success')))
     permissions:
       id-token: write
     environment:
@@ -580,6 +615,7 @@ jobs:
         typecheck,
         docs,
         test,
+        test-macos,
         build,
         auto-tag,
         publish,
@@ -594,4 +630,4 @@ jobs:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-skips: auto-tag, publish, publish-testpypi, binary, upload-binaries, install-smoke
+          allowed-skips: test-macos, auto-tag, publish, publish-testpypi, binary, upload-binaries, install-smoke
