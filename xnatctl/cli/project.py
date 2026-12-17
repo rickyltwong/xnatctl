@@ -166,19 +166,14 @@ def project_create(
     project_id = validate_project_id(project_id)
     service = ProjectService(ctx.get_client())
 
-    resp = service.create_via_post(
+    service.create(
         project_id,
         name=name,
         description=description,
         pi_lastname=pi,
         accessibility=accessibility,
     )
-
-    if resp.status_code in (200, 201):
-        print_success(f"Project created: {project_id}")
-    else:
-        print_error(f"Failed to create project: {resp.text}")
-        raise SystemExit(1)
+    print_success(f"Project created: {project_id}")
 
 
 def _display_role(project: str, group_id: str) -> str:
