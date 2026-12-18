@@ -36,12 +36,13 @@ def test_create_keeps_the_details_and_the_accessibility(
     service = ProjectService(xnat_client)
 
     # XNAT refuses a title another project already uses, so each title
-    # carries the ID. Only a last name, as ``project create --pi`` sends.
+    # carries the ID.
     name = f"Étude & <markup> {project_id}"
     created = service.create(
         project_id,
         name=name,
         description="Created by the integration tier",
+        pi_firstname="Zoë",
         pi_lastname="Müller",
         accessibility=accessibility,
     )
@@ -52,7 +53,7 @@ def test_create_keeps_the_details_and_the_accessibility(
     assert service.get_accessibility(project_id) == accessibility
     rows = xnat_client.get_json("/data/projects", params={"format": "json"})["ResultSet"]["Result"]
     (row,) = [r for r in rows if r.get("ID") == project_id]
-    assert row.get("pi_lastname") == "Müller"
+    assert (row.get("pi_firstname"), row.get("pi_lastname")) == ("Zoë", "Müller")
 
 
 def test_create_refuses_an_existing_project(xnat_client: Any, project_id: str) -> None:

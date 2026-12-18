@@ -4,6 +4,7 @@ import json
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import click
 import pytest
 from click.testing import CliRunner
 from conftest import config_seam, core_config_seam
@@ -304,7 +305,9 @@ class TestProjectCreate:
             mock_client,
             "--name",
             "New Project",
-            "--pi",
+            "--pi-firstname",
+            "Jane",
+            "--pi-lastname",
             "Smith",
             "--accessibility",
             "public",
@@ -317,8 +320,20 @@ class TestProjectCreate:
         assert create_call.args == ("/data/projects/NEWPROJ",)
         body = create_call.kwargs["content"].decode("utf-8")
         assert "<xnat:name>New Project</xnat:name>" in body
-        assert "<xnat:lastname>Smith</xnat:lastname>" in body
+        assert (
+            "<xnat:PI><xnat:firstname>Jane</xnat:firstname><xnat:lastname>Smith</xnat:lastname></xnat:PI>"
+            in body
+        )
         assert access_call.args == ("/data/projects/NEWPROJ/accessibility/public",)
+
+    def test_the_removed_pi_option_is_refused(self, runner: CliRunner) -> None:
+        mock_client = self._client(exists=False)
+
+        result = self._invoke(runner, mock_client, "--pi", "Smith", "--pi-firstname", "Jane")
+
+        assert result.exit_code == 2
+        assert click.NoSuchOption("--pi").format_message() in result.output
+        mock_client.put.assert_not_called()
 
     def test_accessibility_defaults_to_private(self, runner: CliRunner) -> None:
         mock_client = self._client(exists=False)

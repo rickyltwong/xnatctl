@@ -6,16 +6,20 @@ All notable changes to this project will be documented in this file.
 
 **Breaking**
 
+- `project create --pi` is replaced by `--pi-firstname` and
+  `--pi-lastname`, given together. XNAT 1.9.2.1 answers HTTP 500 to a
+  project whose PI has no first name.
 - In the Python API, `ProjectService.create_via_post` is removed. Use
   `ProjectService.create` with keyword arguments
-  (`pi_lastname=...`, `accessibility=...`): its positional order differs,
+  (`pi_firstname=...`, `pi_lastname=...`, `accessibility=...`): its
+  positional order differs,
   and it returns the created `Project` instead of the HTTP response.
   `create` now sends the project as an XML document and sets the
   accessibility in a second request. It raises `ResourceExistsError` when
   its check finds the project already there, instead of overwriting its
   details,
-  `InputValidationError` for an unknown accessibility or a character XML
-  cannot carry, before sending anything, and `OperationError` when the create
+  `InputValidationError` for an unknown accessibility, only one PI name, or a
+  character XML cannot carry, before sending anything, and `OperationError` when the create
   got no clear answer or the project was created but a later step failed.
 - In the Python API, `SubjectService.rename_batch` and
   `SubjectService.rename_pattern` now rename subjects the way
@@ -74,7 +78,7 @@ All notable changes to this project will be documented in this file.
   applies `--accessibility` through the project's accessibility endpoint;
   XNAT creates a project from its document as protected, whatever was
   asked for. The create request is not retried after a
-  server error or timeout. Markup characters in `--name`, `--description` and `--pi` are
+  server error or timeout. Markup characters in `--name`, `--description` and the PI names are
   escaped. It checks first and refuses a project that already exists,
   rather than changing it. If the accessibility cannot be set, it says the
   project was created and gives the `project access` command that fixes it.

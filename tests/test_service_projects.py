@@ -212,10 +212,11 @@ class TestProjectCreate:
     ) -> None:
         self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
 
-        service.create("NEWPROJ", name="Étude", pi_lastname="Müller")
+        service.create("NEWPROJ", name="Étude", pi_firstname="Zoë", pi_lastname="Müller")
 
         root = self._document(mock_client)
         assert root.findtext(f"{{{XNAT_NS}}}name") == "Étude"
+        assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}firstname") == "Zoë"
         assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}lastname") == "Müller"
 
     @pytest.mark.parametrize(
@@ -249,6 +250,27 @@ class TestProjectCreate:
         assert mock_client.put.call_args_list[1].args == (
             "/data/projects/NEWPROJ/accessibility/private",
         )
+
+    def test_blank_pi_names_leave_the_pi_out(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ", pi_firstname="  ", pi_lastname="")
+
+        root = self._document(mock_client)
+        assert root.find(f"{{{XNAT_NS}}}PI") is None
+
+    def test_pi_names_are_sent_as_given(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ", pi_firstname=" Jane", pi_lastname="Smith ")
+
+        root = self._document(mock_client)
+        assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}firstname") == " Jane"
+        assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}lastname") == "Smith "
 
     def test_markup_in_the_text_is_escaped(
         self, service: ProjectService, mock_client: MagicMock
@@ -315,12 +337,35 @@ class TestProjectCreate:
     @pytest.mark.parametrize(
         "field", ["name", "description", "keywords", "pi_firstname", "pi_lastname"]
     )
+    @pytest.mark.parametrize("value", ["a\x0bb", "\x0b"], ids=["inside", "alone"])
     def test_a_control_character_sends_nothing(
-        self, service: ProjectService, mock_client: MagicMock, field: str
+        self, service: ProjectService, mock_client: MagicMock, field: str, value: str
     ) -> None:
+        # Refused even when the field would otherwise count as blank.
         with pytest.raises(InputValidationError, match=f"{field} holds a character"):
-            service.create("NEWPROJ", **{field: "a\x0bb"})
+            service.create("NEWPROJ", **{field: value})
 
+        mock_client.get.assert_not_called()
+        mock_client.put.assert_not_called()
+
+    @pytest.mark.parametrize("partner", [None, "", "   "], ids=["none", "empty", "blank"])
+    @pytest.mark.parametrize(
+        ("given", "missing"),
+        [("pi_firstname", "pi_lastname"), ("pi_lastname", "pi_firstname")],
+    )
+    def test_one_pi_name_sends_nothing(
+        self,
+        service: ProjectService,
+        mock_client: MagicMock,
+        given: str,
+        missing: str,
+        partner: str | None,
+    ) -> None:
+        # XNAT 1.9.2.1 answers HTTP 500 to a PI without a first name.
+        with pytest.raises(InputValidationError, match="both the PI's first and last name") as exc:
+            service.create("NEWPROJ", **{given: "Smith", missing: partner})
+
+        assert exc.value.field == missing
         mock_client.get.assert_not_called()
         mock_client.put.assert_not_called()
 

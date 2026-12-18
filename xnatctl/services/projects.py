@@ -132,7 +132,7 @@ class ProjectService(BaseService):
             name: Project name (defaults to project_id)
             description: Project description
             keywords: Space-separated keywords
-            pi_firstname: PI first name
+            pi_firstname: PI first name; give both PI names or neither
             pi_lastname: PI last name
             accessibility: Access level (private, protected, public)
 
@@ -141,8 +141,8 @@ class ProjectService(BaseService):
 
         Raises:
             InputValidationError: If ``accessibility`` is not one of the three
-                levels, or a value holds a character XML cannot carry.
-                Nothing is sent.
+                levels, only one PI name is given, or a value holds a
+                character XML cannot carry. Nothing is sent.
             ResourceExistsError: If the server has the project already. A PUT
                 to an existing project would overwrite its details.
             OperationError: If the create got no clear answer, so whether the
@@ -497,6 +497,16 @@ def _project_xml(
 ) -> str:
     """Build the ``xnat:projectData`` document that creates a project."""
     _xml_text("project_id", project_id)
+    for field, value in (("pi_firstname", pi_firstname), ("pi_lastname", pi_lastname)):
+        if value:
+            _xml_text(field, value)
+    firstname = pi_firstname if pi_firstname and pi_firstname.strip() else None
+    lastname = pi_lastname if pi_lastname and pi_lastname.strip() else None
+    if (firstname is None) != (lastname is None):
+        raise InputValidationError(
+            "give both the PI's first and last name, or neither",
+            field="pi_lastname" if firstname else "pi_firstname",
+        )
     elements = [f"<xnat:name>{_xml_text('name', name)}</xnat:name>"]
     if description:
         elements.append(
@@ -504,13 +514,11 @@ def _project_xml(
         )
     if keywords:
         elements.append(f"<xnat:keywords>{_xml_text('keywords', keywords)}</xnat:keywords>")
-    if pi_firstname or pi_lastname:
-        pi = ""
-        if pi_firstname:
-            pi += f"<xnat:firstname>{_xml_text('pi_firstname', pi_firstname)}</xnat:firstname>"
-        if pi_lastname:
-            pi += f"<xnat:lastname>{_xml_text('pi_lastname', pi_lastname)}</xnat:lastname>"
-        elements.append(f"<xnat:PI>{pi}</xnat:PI>")
+    if firstname and lastname:
+        elements.append(
+            f"<xnat:PI><xnat:firstname>{_xml_text('pi_firstname', firstname)}</xnat:firstname>"
+            f"<xnat:lastname>{_xml_text('pi_lastname', lastname)}</xnat:lastname></xnat:PI>"
+        )
     return (
         f"<xnat:projectData ID={quoteattr(project_id)} secondary_ID={quoteattr(project_id)}"
         f' xmlns:xnat="http://nrg.wustl.edu/xnat">{"".join(elements)}</xnat:projectData>'
