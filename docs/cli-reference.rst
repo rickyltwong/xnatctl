@@ -282,7 +282,7 @@ List projects as a table or JSON, inspect one, or create a new project:
    $ xnatctl project list
    $ xnatctl project list --output json
    $ xnatctl project show MYPROJECT
-   $ xnatctl project create NEWPROJ --name "New Project" --pi Smith
+   $ xnatctl project create NEWPROJ --name "New Project" --pi-firstname Jane --pi-lastname Smith
 
 Transfer a project to another XNAT server:
 
