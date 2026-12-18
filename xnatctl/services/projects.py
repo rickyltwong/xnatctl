@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import builtins
+import re
 from typing import Any
+from xml.sax.saxutils import quoteattr
 
 import httpx
 
-from xnatctl.core.exceptions import InputValidationError, ResourceNotFoundError
+from xnatctl.core.exceptions import (
+    InputValidationError,
+    OperationError,
+    ResourceExistsError,
+    ResourceNotFoundError,
+    XNATConnectionError,
+    XNATCtlError,
+)
 from xnatctl.core.validation import quote_path_segment
 from xnatctl.models.hierarchy import ProjectRef
 from xnatctl.models.project import Project
@@ -111,36 +120,94 @@ class ProjectService(BaseService):
     ) -> Project:
         """Create a new project.
 
+        Checks that the project does not exist yet, PUTs the project's XML
+        document without retrying it after a server error or timeout, then
+        reads its accessibility and sets it with a PUT to the project's
+        ``accessibility`` endpoint if it differs: XNAT creates a project from
+        the document as protected. Two creates of the same ID at the same
+        moment can both pass the check.
+
         Args:
             project_id: Project ID (must be unique)
             name: Project name (defaults to project_id)
             description: Project description
-            keywords: Comma-separated keywords
-            pi_firstname: PI first name
+            keywords: Space-separated keywords
+            pi_firstname: PI first name; give both PI names or neither
             pi_lastname: PI last name
             accessibility: Access level (private, protected, public)
 
         Returns:
             Created Project object
+
+        Raises:
+            InputValidationError: If ``accessibility`` is not one of the three
+                levels, only one PI name is given, or a value holds a
+                character XML cannot carry. Nothing is sent.
+            ResourceExistsError: If the server has the project already. A PUT
+                to an existing project would overwrite its details.
+            OperationError: If the create got no clear answer, so whether the
+                project exists is unknown, or the project was created but
+                checking or setting its accessibility, or reading it back,
+                failed.
         """
+        if accessibility not in PROJECT_ACCESSIBILITY:
+            raise InputValidationError(
+                f"accessibility must be one of {', '.join(PROJECT_ACCESSIBILITY)}",
+                field="accessibility",
+                value=accessibility,
+            )
+        document = _project_xml(
+            project_id,
+            name=name or project_id,
+            description=description,
+            keywords=keywords,
+            pi_firstname=pi_firstname,
+            pi_lastname=pi_lastname,
+        )
         path = f"/data/projects/{quote_path_segment(project_id)}"
-        params: dict[str, Any] = {}
+        try:
+            self.client.get(path, params={"format": "json"})
+        except ResourceNotFoundError:
+            pass
+        else:
+            raise ResourceExistsError("project", project_id)
 
-        if name:
-            params["name"] = name
-        if description:
-            params["description"] = description
-        if keywords:
-            params["keywords"] = keywords
-        if pi_firstname:
-            params["pi_firstname"] = pi_firstname
-        if pi_lastname:
-            params["pi_lastname"] = pi_lastname
-        if accessibility:
-            params["accessibility"] = accessibility
-
-        self._put(path, params=params)
-        return self.get(project_id)
+        fix = (
+            f"xnatctl project access {project_id} --set {accessibility} --yes, "
+            "with the same profile"
+        )
+        try:
+            self._put(
+                path,
+                content=document.encode("utf-8"),
+                headers={"Content-Type": "application/xml; charset=UTF-8"},
+                max_retries=0,
+            )
+        except XNATConnectionError as e:
+            raise OperationError(
+                "create",
+                f"the create of project {project_id} got no clear answer, so whether it "
+                f"exists is unknown: {e}. Check with xnatctl project show {project_id}; "
+                f"if it exists, set its accessibility with: {fix}",
+            ) from e
+        try:
+            if self.get_accessibility(project_id) != accessibility:
+                self.set_accessibility(project_id, accessibility)
+        except XNATCtlError as e:
+            raise OperationError(
+                "create",
+                f"project {project_id} was created, but making its accessibility "
+                f"{accessibility} failed, so its accessibility is unconfirmed: {e}. "
+                f"Set it with: {fix}",
+            ) from e
+        try:
+            return self.get(project_id)
+        except (XNATCtlError, ValueError) as e:
+            raise OperationError(
+                "create",
+                f"project {project_id} was created with accessibility {accessibility}, "
+                f"but reading it back failed: {e}",
+            ) from e
 
     def delete(
         self,
@@ -401,34 +468,61 @@ class ProjectService(BaseService):
         )
         return HierarchyService.extract_rows(data)
 
-    def create_via_post(
-        self,
-        project_id: str,
-        name: str | None = None,
-        description: str | None = None,
-        pi_lastname: str | None = None,
-        accessibility: str = "private",
-    ) -> httpx.Response:
-        """Create a project by POSTing its XML document.
 
-        Distinct from :meth:`create`, which PUTs querystring params. This mirrors
-        the XML-body POST the CLI has always sent; the caller inspects the
-        returned response's status code.
-        """
-        name = name or project_id
-        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<xnat:Project ID="{project_id}" xmlns:xnat="http://nrg.wustl.edu/xnat">
-    <xnat:name>{name}</xnat:name>
-"""
-        if description:
-            xml += f"    <xnat:description>{description}</xnat:description>\n"
-        if pi_lastname:
-            xml += f"    <xnat:PI><xnat:lastname>{pi_lastname}</xnat:lastname></xnat:PI>\n"
-        xml += "</xnat:Project>"
+PROJECT_ACCESSIBILITY = ("private", "protected", "public")
 
-        return self.client.post(
-            f"/data/projects/{quote_path_segment(project_id)}",
-            params={"accessibility": accessibility},
-            data=xml,
-            headers={"Content-Type": "text/xml"},
+# Characters XML 1.0 cannot carry, even escaped.
+_NOT_XML_CHAR = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def _xml_text(field: str, value: str) -> str:
+    if _NOT_XML_CHAR.search(value):
+        raise InputValidationError(
+            f"{field} holds a character that XML cannot carry",
+            field=field,
+            value=value,
         )
+    # XNAT's XML reader drops every blank piece of text the parser hands it,
+    # and the parser splits text at each escaped character, so the space in
+    # "A &amp; &lt;B" would be lost. A CDATA section has no escaped characters
+    # to split at. Line endings arrive as newlines, as XML requires.
+    return "<![CDATA[" + value.replace("]]>", "]]]]><![CDATA[>") + "]]>"
+
+
+def _project_xml(
+    project_id: str,
+    *,
+    name: str,
+    description: str | None,
+    keywords: str | None,
+    pi_firstname: str | None,
+    pi_lastname: str | None,
+) -> str:
+    """Build the ``xnat:projectData`` document that creates a project."""
+    _xml_text("project_id", project_id)
+    for field, value in (("pi_firstname", pi_firstname), ("pi_lastname", pi_lastname)):
+        if value:
+            _xml_text(field, value)
+    firstname = pi_firstname if pi_firstname and pi_firstname.strip() else None
+    lastname = pi_lastname if pi_lastname and pi_lastname.strip() else None
+    if (firstname is None) != (lastname is None):
+        raise InputValidationError(
+            "give both the PI's first and last name, or neither",
+            field="pi_lastname" if firstname else "pi_firstname",
+        )
+    elements = [f"<xnat:name>{_xml_text('name', name)}</xnat:name>"]
+    if description:
+        elements.append(
+            f"<xnat:description>{_xml_text('description', description)}</xnat:description>"
+        )
+    if keywords:
+        elements.append(f"<xnat:keywords>{_xml_text('keywords', keywords)}</xnat:keywords>")
+    if firstname and lastname:
+        elements.append(
+            f"<xnat:PI><xnat:firstname>{_xml_text('pi_firstname', firstname)}</xnat:firstname>"
+            f"<xnat:lastname>{_xml_text('pi_lastname', lastname)}</xnat:lastname></xnat:PI>"
+        )
+    return (
+        f"<xnat:projectData ID={quoteattr(project_id)} secondary_ID={quoteattr(project_id)}"
+        f' xmlns:xnat="http://nrg.wustl.edu/xnat">{"".join(elements)}</xnat:projectData>'
+    )

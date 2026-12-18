@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import click
 import pytest
 from click.testing import CliRunner
 from conftest import config_seam, core_config_seam
 
 from xnatctl.cli.main import cli
 from xnatctl.core.config import Config, Profile
+from xnatctl.core.exceptions import ResourceNotFoundError
 
 
 @pytest.fixture
@@ -269,80 +272,87 @@ class TestProjectShow:
 
 
 class TestProjectCreate:
-    def test_project_create_success(self, runner: CliRunner) -> None:
+    def _client(self, *, exists: bool) -> MagicMock:
         mock_client = MagicMock()
         mock_client.is_authenticated = True
         mock_client.base_url = "https://xnat.example.org"
         mock_client.whoami.return_value = {"username": "testuser"}
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_client.post.return_value = mock_resp
+        found = MagicMock()
+        found.json.return_value = {"ResultSet": {"Result": [{"ID": "NEWPROJ"}]}}
+        if exists:
+            mock_client.get.return_value = found
+        else:
+            current = MagicMock(text="protected")
+            mock_client.get.side_effect = [
+                ResourceNotFoundError("resource", "/data/projects/NEWPROJ"),
+                current,
+                found,
+            ]
+        mock_client.put.return_value = MagicMock(headers={"content-type": "text/plain"})
+        return mock_client
 
+    def _invoke(self, runner: CliRunner, mock_client: MagicMock, *args: str) -> Any:
         with core_config_seam(_mock_config()):
             with config_seam(_mock_config()):
                 with patch("xnatctl.cli.common.XNATClient", return_value=mock_client):
-                    result = runner.invoke(
-                        cli,
-                        [
-                            "project",
-                            "create",
-                            "NEWPROJ",
-                            "--name",
-                            "New Project",
-                            "--pi",
-                            "Smith",
-                        ],
-                    )
+                    return runner.invoke(cli, ["project", "create", "NEWPROJ", *args])
 
-        assert result.exit_code == 0
-        assert "NEWPROJ" in result.output
+    def test_creates_with_a_put_then_sets_accessibility(self, runner: CliRunner) -> None:
+        mock_client = self._client(exists=False)
 
-    def test_project_create_failure(self, runner: CliRunner) -> None:
-        mock_client = MagicMock()
-        mock_client.is_authenticated = True
-        mock_client.base_url = "https://xnat.example.org"
-        mock_client.whoami.return_value = {"username": "testuser"}
-        mock_resp = MagicMock()
-        mock_resp.status_code = 409
-        mock_resp.text = "Project already exists"
-        mock_client.post.return_value = mock_resp
+        result = self._invoke(
+            runner,
+            mock_client,
+            "--name",
+            "New Project",
+            "--pi-firstname",
+            "Jane",
+            "--pi-lastname",
+            "Smith",
+            "--accessibility",
+            "public",
+        )
 
-        with core_config_seam(_mock_config()):
-            with config_seam(_mock_config()):
-                with patch("xnatctl.cli.common.XNATClient", return_value=mock_client):
-                    result = runner.invoke(cli, ["project", "create", "EXISTING"])
+        assert result.exit_code == 0, result.output
+        assert "Project created: NEWPROJ" in result.output
+        mock_client.post.assert_not_called()
+        create_call, access_call = mock_client.put.call_args_list
+        assert create_call.args == ("/data/projects/NEWPROJ",)
+        body = create_call.kwargs["content"].decode("utf-8")
+        assert "<xnat:name><![CDATA[New Project]]></xnat:name>" in body
+        assert (
+            "<xnat:PI><xnat:firstname><![CDATA[Jane]]></xnat:firstname>"
+            "<xnat:lastname><![CDATA[Smith]]></xnat:lastname></xnat:PI>" in body
+        )
+        assert access_call.args == ("/data/projects/NEWPROJ/accessibility/public",)
+
+    def test_the_removed_pi_option_is_refused(self, runner: CliRunner) -> None:
+        mock_client = self._client(exists=False)
+
+        result = self._invoke(runner, mock_client, "--pi", "Smith", "--pi-firstname", "Jane")
+
+        assert result.exit_code == 2
+        assert click.NoSuchOption("--pi").format_message() in result.output
+        mock_client.put.assert_not_called()
+
+    def test_accessibility_defaults_to_private(self, runner: CliRunner) -> None:
+        mock_client = self._client(exists=False)
+
+        result = self._invoke(runner, mock_client)
+
+        assert result.exit_code == 0, result.output
+        assert mock_client.put.call_args_list[1].args == (
+            "/data/projects/NEWPROJ/accessibility/private",
+        )
+
+    def test_refuses_an_existing_project(self, runner: CliRunner) -> None:
+        mock_client = self._client(exists=True)
+
+        result = self._invoke(runner, mock_client, "--name", "Other")
 
         assert result.exit_code != 0
-
-    def test_project_create_with_description(self, runner: CliRunner) -> None:
-        mock_client = MagicMock()
-        mock_client.is_authenticated = True
-        mock_client.base_url = "https://xnat.example.org"
-        mock_client.whoami.return_value = {"username": "testuser"}
-        mock_resp = MagicMock()
-        mock_resp.status_code = 201
-        mock_client.post.return_value = mock_resp
-
-        with core_config_seam(_mock_config()):
-            with config_seam(_mock_config()):
-                with patch("xnatctl.cli.common.XNATClient", return_value=mock_client):
-                    result = runner.invoke(
-                        cli,
-                        [
-                            "project",
-                            "create",
-                            "NEWPROJ",
-                            "--description",
-                            "A new project",
-                            "--accessibility",
-                            "protected",
-                        ],
-                    )
-
-        assert result.exit_code == 0
-        mock_client.post.assert_called_once()
-        call_kwargs = mock_client.post.call_args
-        assert "accessibility" in str(call_kwargs)
+        assert "project already exists: NEWPROJ" in result.output
+        mock_client.put.assert_not_called()
 
 
 class TestProjectUsers:

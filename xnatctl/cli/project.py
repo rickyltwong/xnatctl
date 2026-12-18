@@ -142,7 +142,8 @@ def project_show(ctx: Context, project_id: str) -> None:
 @click.argument("project_id")
 @click.option("--name", help="Project name (defaults to ID)")
 @click.option("--description", help="Project description")
-@click.option("--pi", help="Principal investigator last name")
+@click.option("--pi-firstname", help="Principal investigator first name (needs --pi-lastname)")
+@click.option("--pi-lastname", help="Principal investigator last name (needs --pi-firstname)")
 @click.option(
     "--accessibility", type=click.Choice(["public", "protected", "private"]), default="private"
 )
@@ -154,31 +155,28 @@ def project_create(
     project_id: str,
     name: str | None,
     description: str | None,
-    pi: str | None,
+    pi_firstname: str | None,
+    pi_lastname: str | None,
     accessibility: str,
 ) -> None:
     """Create a new project.
 
     \b
     Example:
-        xnatctl project create NEWPROJ --name "New Project" --pi Smith
+        xnatctl project create NEWPROJ --name "New Project" --pi-firstname Jane --pi-lastname Smith
     """
     project_id = validate_project_id(project_id)
     service = ProjectService(ctx.get_client())
 
-    resp = service.create_via_post(
+    service.create(
         project_id,
         name=name,
         description=description,
-        pi_lastname=pi,
+        pi_firstname=pi_firstname,
+        pi_lastname=pi_lastname,
         accessibility=accessibility,
     )
-
-    if resp.status_code in (200, 201):
-        print_success(f"Project created: {project_id}")
-    else:
-        print_error(f"Failed to create project: {resp.text}")
-        raise SystemExit(1)
+    print_success(f"Project created: {project_id}")
 
 
 def _display_role(project: str, group_id: str) -> str:

@@ -1,13 +1,26 @@
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from conftest import make_response
 
-from xnatctl.core.exceptions import ResourceNotFoundError
+from xnatctl.core.exceptions import (
+    ClientRequestError,
+    InputValidationError,
+    NetworkError,
+    OperationError,
+    PermissionDeniedError,
+    ResourceExistsError,
+    ResourceNotFoundError,
+    ServerError,
+)
 from xnatctl.models.project import Project
 from xnatctl.services.projects import ProjectService
+
+XNAT_NS = "http://nrg.wustl.edu/xnat"
 
 
 @pytest.fixture
@@ -131,33 +144,346 @@ class TestProjectGet:
 
 
 class TestProjectCreate:
-    def test_create_calls_put_then_get(
+    def _missing_then(
+        self, mock_client: MagicMock, row: dict[str, Any], current: str = "protected"
+    ) -> None:
+        mock_client.get.side_effect = [
+            ResourceNotFoundError("resource", "/data/projects/NEWPROJ"),
+            make_response(text=current, content_type="text/plain"),
+            make_response({"ResultSet": {"Result": [row]}}),
+        ]
+        mock_client.put.return_value = make_response("", content_type="text/plain")
+
+    @staticmethod
+    def _document(mock_client: MagicMock) -> ET.Element:
+        body = mock_client.put.call_args_list[0].kwargs["content"]
+        assert isinstance(body, bytes)
+        return ET.fromstring(body.decode("utf-8"))
+
+    def test_puts_the_xml_then_sets_accessibility_then_reads_back(
         self, service: ProjectService, mock_client: MagicMock
     ) -> None:
-        mock_client.put.return_value = make_response("", content_type="text/plain")
-        mock_client.get.return_value = make_response(
-            {"ResultSet": {"Result": [SAMPLE_PROJECT_ROW]}}
-        )
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
 
-        result = service.create("PROJ01", name="Test Project", accessibility="private")
+        result = service.create(
+            "NEWPROJ",
+            name="New Project",
+            description="A test",
+            keywords="mri pet",
+            pi_firstname="Ada",
+            pi_lastname="Smith",
+            accessibility="public",
+        )
 
         assert isinstance(result, Project)
-        mock_client.put.assert_called_once()
-        put_kwargs = mock_client.put.call_args
-        assert put_kwargs[1]["params"]["name"] == "Test Project"
-        assert put_kwargs[1]["params"]["accessibility"] == "private"
+        mock_client.post.assert_not_called()
+        create_call, access_call = mock_client.put.call_args_list
+        assert create_call.args == ("/data/projects/NEWPROJ",)
+        assert create_call.kwargs["headers"] == {"Content-Type": "application/xml; charset=UTF-8"}
+        assert create_call.kwargs["max_retries"] == 0
+        root = self._document(mock_client)
+        assert root.tag == f"{{{XNAT_NS}}}projectData"
+        assert root.attrib == {"ID": "NEWPROJ", "secondary_ID": "NEWPROJ"}
+        assert [(child.tag.split("}")[1], child.text) for child in root] == [
+            ("name", "New Project"),
+            ("description", "A test"),
+            ("keywords", "mri pet"),
+            ("PI", None),
+        ]
+        pi = root.find(f"{{{XNAT_NS}}}PI")
+        assert pi is not None
+        assert [(c.tag.split("}")[1], c.text) for c in pi] == [
+            ("firstname", "Ada"),
+            ("lastname", "Smith"),
+        ]
+        assert access_call.args == ("/data/projects/NEWPROJ/accessibility/public",)
 
-    def test_create_optional_params(self, service: ProjectService, mock_client: MagicMock) -> None:
-        mock_client.put.return_value = make_response("", content_type="text/plain")
+    def test_an_accessibility_already_in_place_is_not_set_again(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW, current="private")
+
+        service.create("NEWPROJ", accessibility="private")
+
+        assert mock_client.put.call_count == 1
+
+    def test_non_ascii_text_is_sent_as_utf8(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ", name="Étude", pi_firstname="Zoë", pi_lastname="Müller")
+
+        root = self._document(mock_client)
+        assert root.findtext(f"{{{XNAT_NS}}}name") == "Étude"
+        assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}firstname") == "Zoë"
+        assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}lastname") == "Müller"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            PermissionDeniedError(resource="/data/projects/NEWPROJ"),
+            ClientRequestError(409, "PUT", "/data/projects/NEWPROJ", "conflict"),
+        ],
+        ids=["403", "409"],
+    )
+    def test_a_refused_create_is_reported_as_it_is(
+        self, service: ProjectService, mock_client: MagicMock, error: Exception
+    ) -> None:
+        mock_client.get.side_effect = ResourceNotFoundError("resource", "/data/projects/NEWPROJ")
+        mock_client.put.side_effect = error
+
+        with pytest.raises(type(error)):
+            service.create("NEWPROJ")
+
+        assert mock_client.put.call_count == 1
+
+    def test_name_defaults_to_the_id_and_optional_fields_are_left_out(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ")
+
+        root = self._document(mock_client)
+        assert [(child.tag.split("}")[1], child.text) for child in root] == [("name", "NEWPROJ")]
+        assert mock_client.put.call_args_list[1].args == (
+            "/data/projects/NEWPROJ/accessibility/private",
+        )
+
+    def test_blank_pi_names_leave_the_pi_out(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ", pi_firstname="  ", pi_lastname="")
+
+        root = self._document(mock_client)
+        assert root.find(f"{{{XNAT_NS}}}PI") is None
+
+    def test_pi_names_are_sent_as_given(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ", pi_firstname=" Jane", pi_lastname="Smith ")
+
+        root = self._document(mock_client)
+        assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}firstname") == " Jane"
+        assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}lastname") == "Smith "
+
+    def test_markup_is_kept_as_text(self, service: ProjectService, mock_client: MagicMock) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create(
+            "NEWPROJ",
+            name='A & B <"x">',
+            description="</xnat:description>",
+            keywords="a<b",
+            pi_firstname="O'Brien & co",
+            pi_lastname="<Smith>",
+        )
+
+        root = self._document(mock_client)
+        assert root.findtext(f"{{{XNAT_NS}}}name") == 'A & B <"x">'
+        assert root.findtext(f"{{{XNAT_NS}}}description") == "</xnat:description>"
+        assert root.findtext(f"{{{XNAT_NS}}}keywords") == "a<b"
+        assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}firstname") == "O'Brien & co"
+        assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}lastname") == "<Smith>"
+
+    def test_refuses_a_project_that_already_exists(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
         mock_client.get.return_value = make_response(
             {"ResultSet": {"Result": [SAMPLE_PROJECT_ROW]}}
         )
 
-        service.create("PROJ01")
+        with pytest.raises(ResourceExistsError, match="project already exists: PROJ01"):
+            service.create("PROJ01", name="Other")
 
-        put_kwargs = mock_client.put.call_args
-        assert "description" not in put_kwargs[1]["params"]
-        assert "keywords" not in put_kwargs[1]["params"]
+        mock_client.put.assert_not_called()
+
+    def test_an_empty_answer_is_not_taken_as_missing(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        mock_client.get.return_value = make_response({"ResultSet": {"Result": []}})
+
+        with pytest.raises(ResourceExistsError):
+            service.create("NEWPROJ")
+
+        mock_client.put.assert_not_called()
+
+    def test_a_denied_check_sends_nothing(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        mock_client.get.side_effect = PermissionDeniedError(resource="/data/projects/NEWPROJ")
+
+        with pytest.raises(PermissionDeniedError):
+            service.create("NEWPROJ")
+
+        mock_client.put.assert_not_called()
+
+    def test_an_unknown_accessibility_sends_nothing(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        with pytest.raises(InputValidationError, match="accessibility must be one of"):
+            service.create("NEWPROJ", accessibility="privtae")
+
+        mock_client.get.assert_not_called()
+        mock_client.put.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "field", ["name", "description", "keywords", "pi_firstname", "pi_lastname"]
+    )
+    @pytest.mark.parametrize("value", ["a\x0bb", "\x0b"], ids=["inside", "alone"])
+    def test_a_control_character_sends_nothing(
+        self, service: ProjectService, mock_client: MagicMock, field: str, value: str
+    ) -> None:
+        # Refused even when the field would otherwise count as blank.
+        with pytest.raises(InputValidationError, match=f"{field} holds a character"):
+            service.create("NEWPROJ", **{field: value})
+
+        mock_client.get.assert_not_called()
+        mock_client.put.assert_not_called()
+
+    @pytest.mark.parametrize("partner", [None, "", "   "], ids=["none", "empty", "blank"])
+    @pytest.mark.parametrize(
+        ("given", "missing"),
+        [("pi_firstname", "pi_lastname"), ("pi_lastname", "pi_firstname")],
+    )
+    def test_one_pi_name_sends_nothing(
+        self,
+        service: ProjectService,
+        mock_client: MagicMock,
+        given: str,
+        missing: str,
+        partner: str | None,
+    ) -> None:
+        # XNAT 1.9.2.1 answers HTTP 500 to a PI without a first name.
+        with pytest.raises(InputValidationError, match="both the PI's first and last name") as exc:
+            service.create("NEWPROJ", **{given: "Smith", missing: partner})
+
+        assert exc.value.field == missing
+        mock_client.get.assert_not_called()
+        mock_client.put.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            PermissionDeniedError(resource="/data/projects/NEWPROJ/accessibility/private"),
+            ServerError(500, "PUT", "/data/projects/NEWPROJ/accessibility/private", "boom"),
+            NetworkError("https://xnat.example.org", "Timeout after 60s"),
+        ],
+        ids=["403", "500", "network"],
+    )
+    def test_a_failed_accessibility_says_the_project_exists_and_how_to_fix_it(
+        self, service: ProjectService, mock_client: MagicMock, error: Exception
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+        mock_client.put.side_effect = [make_response("", content_type="text/plain"), error]
+
+        with pytest.raises(OperationError) as excinfo:
+            service.create("NEWPROJ")
+
+        message = str(excinfo.value)
+        assert "project NEWPROJ was created" in message
+        assert "accessibility is unconfirmed" in message
+        assert "xnatctl project access NEWPROJ --set private --yes, with the same profile" in (
+            message
+        )
+
+    def test_a_create_without_a_clear_answer_says_so_and_sets_nothing_else(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        mock_client.get.side_effect = ResourceNotFoundError("resource", "/data/projects/NEWPROJ")
+        mock_client.put.side_effect = NetworkError("https://xnat.example.org", "Timeout after 60s")
+
+        with pytest.raises(OperationError) as excinfo:
+            service.create("NEWPROJ", accessibility="protected")
+
+        message = str(excinfo.value)
+        assert "whether it exists is unknown" in message
+        assert "xnatctl project show NEWPROJ" in message
+        assert "xnatctl project access NEWPROJ --set protected --yes, with the same profile" in (
+            message
+        )
+        assert mock_client.put.call_count == 1
+
+    def test_a_malformed_read_back_says_both_writes_succeeded(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, {"name": "no ID field"})
+
+        with pytest.raises(OperationError, match="created with accessibility private"):
+            service.create("NEWPROJ")
+
+    def test_line_endings_arrive_as_newlines(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ", description="line one\r\nline two\rthree")
+
+        root = self._document(mock_client)
+        assert root.findtext(f"{{{XNAT_NS}}}description") == "line one\nline two\nthree"
+
+    def test_text_goes_as_one_cdata_section(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        # XNAT drops each blank piece of text its parser reports, and the parser
+        # reports text in pieces split at every escaped character: escaped, the
+        # space between "&" and "<" came back missing from XNAT 1.9.2.1.
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ", name="Étude & <markup>")
+
+        body = mock_client.put.call_args_list[0].kwargs["content"].decode("utf-8")
+        assert "<xnat:name><![CDATA[Étude & <markup>]]></xnat:name>" in body
+
+    def test_a_cdata_terminator_in_the_text_survives(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ", name="a ]]> b ]]>")
+
+        root = self._document(mock_client)
+        assert root.findtext(f"{{{XNAT_NS}}}name") == "a ]]> b ]]>"
+
+    def test_a_control_character_in_the_id_names_the_id(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        with pytest.raises(InputValidationError, match="project_id holds a character"):
+            service.create("A\x0bB")
+
+        mock_client.put.assert_not_called()
+
+    def test_a_failed_read_back_says_both_writes_succeeded(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        mock_client.get.side_effect = [
+            ResourceNotFoundError("resource", "/data/projects/NEWPROJ"),
+            make_response(text="protected", content_type="text/plain"),
+            ServerError(500, "GET", "/data/projects/NEWPROJ", "boom"),
+        ]
+        mock_client.put.return_value = make_response("", content_type="text/plain")
+
+        with pytest.raises(OperationError, match="created with accessibility private"):
+            service.create("NEWPROJ")
+
+        assert mock_client.put.call_count == 2
+
+    def test_a_failed_accessibility_check_says_the_project_exists(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        mock_client.get.side_effect = [
+            ResourceNotFoundError("resource", "/data/projects/NEWPROJ"),
+            ServerError(500, "GET", "/data/projects/NEWPROJ/accessibility", "boom"),
+        ]
+        mock_client.put.return_value = make_response("", content_type="text/plain")
+
+        with pytest.raises(OperationError, match="project NEWPROJ was created"):
+            service.create("NEWPROJ")
 
 
 class TestProjectDelete:
@@ -269,45 +595,6 @@ class TestProjectRawAccessors:
 
         assert rows == [{"ID": "EXP01"}]
         mock_client.get_json.assert_called_once_with("/data/projects/PROJ01/experiments")
-
-    def test_create_via_post_success(self, service: ProjectService, mock_client: MagicMock) -> None:
-        mock_client.post.return_value = make_response("", status_code=201)
-
-        resp = service.create_via_post(
-            "NEWPROJ",
-            name="New Project",
-            description="A test",
-            pi_lastname="Smith",
-            accessibility="protected",
-        )
-
-        assert resp.status_code == 201
-        call = mock_client.post.call_args
-        assert call[0][0] == "/data/projects/NEWPROJ"
-        assert call[1]["params"] == {"accessibility": "protected"}
-        assert call[1]["headers"] == {"Content-Type": "text/xml"}
-        assert call[1]["data"] == (
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<xnat:Project ID="NEWPROJ" xmlns:xnat="http://nrg.wustl.edu/xnat">\n'
-            "    <xnat:name>New Project</xnat:name>\n"
-            "    <xnat:description>A test</xnat:description>\n"
-            "    <xnat:PI><xnat:lastname>Smith</xnat:lastname></xnat:PI>\n"
-            "</xnat:Project>"
-        )
-
-    def test_create_via_post_defaults_name_and_omits_optional_xml(
-        self, service: ProjectService, mock_client: MagicMock
-    ) -> None:
-        mock_client.post.return_value = make_response("", status_code=200)
-
-        service.create_via_post("NEWPROJ")
-
-        assert mock_client.post.call_args[1]["data"] == (
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<xnat:Project ID="NEWPROJ" xmlns:xnat="http://nrg.wustl.edu/xnat">\n'
-            "    <xnat:name>NEWPROJ</xnat:name>\n"
-            "</xnat:Project>"
-        )
 
 
 class TestProjectSetAccessibility:
