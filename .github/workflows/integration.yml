@@ -63,7 +63,12 @@ jobs:
       - name: XNAT logs
         # The most useful artifact when this job fails is what the server said.
         if: failure()
-        run: docker compose -f docker-compose.integration.yml logs --tail=300 xnat-web
+        # Tomcat's stdout holds only the container log; XNAT writes its own
+        # stack traces under xnat.home/logs.
+        run: |
+          docker compose -f docker-compose.integration.yml logs --tail=300 xnat-web || true
+          docker compose -f docker-compose.integration.yml exec -T xnat-web \
+            sh -c 'cd /data/xnat/home/logs && tail -n 200 restlet.log xdat.log sql.log application.log' || true
 
       - name: Tear down
         if: always()
