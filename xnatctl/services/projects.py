@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 import re
 from typing import Any
-from xml.sax.saxutils import escape, quoteattr
+from xml.sax.saxutils import quoteattr
 
 import httpx
 
@@ -482,8 +482,11 @@ def _xml_text(field: str, value: str) -> str:
             field=field,
             value=value,
         )
-    # A bare carriage return would reach XNAT as a newline.
-    return escape(value, {"\r": "&#13;"})
+    # XNAT's XML reader drops every blank piece of text the parser hands it,
+    # and the parser splits text at each escaped character, so the space in
+    # "A &amp; &lt;B" would be lost. A CDATA section has no escaped characters
+    # to split at. Line endings arrive as newlines, as XML requires.
+    return "<![CDATA[" + value.replace("]]>", "]]]]><![CDATA[>") + "]]>"
 
 
 def _project_xml(

@@ -78,9 +78,10 @@ All notable changes to this project will be documented in this file.
   applies `--accessibility` through the project's accessibility endpoint;
   XNAT creates a project from its document as protected, whatever was
   asked for. The create request is not retried after a
-  server error or timeout. Markup characters in `--name`, `--description` and the PI names are
-  escaped. It checks first and refuses a project that already exists,
-  rather than changing it. If the accessibility cannot be set, it says the
+  server error or timeout. The text fields go as CDATA sections instead of
+  escaped text: XNAT dropped the space in `& <` because its parser split the
+  text at each escaped character. Line endings arrive as newlines. It checks
+  first and refuses a project that already exists, rather than changing it. If the accessibility cannot be set, it says the
   project was created and gives the `project access` command that fixes it.
 - CI runs the macOS tests only on pull requests to `main`, pushes to
   `main`, and a manual run with `-f macos=true`. Hosted macOS runners are

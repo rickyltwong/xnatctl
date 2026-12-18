@@ -319,10 +319,10 @@ class TestProjectCreate:
         create_call, access_call = mock_client.put.call_args_list
         assert create_call.args == ("/data/projects/NEWPROJ",)
         body = create_call.kwargs["content"].decode("utf-8")
-        assert "<xnat:name>New Project</xnat:name>" in body
+        assert "<xnat:name><![CDATA[New Project]]></xnat:name>" in body
         assert (
-            "<xnat:PI><xnat:firstname>Jane</xnat:firstname><xnat:lastname>Smith</xnat:lastname></xnat:PI>"
-            in body
+            "<xnat:PI><xnat:firstname><![CDATA[Jane]]></xnat:firstname>"
+            "<xnat:lastname><![CDATA[Smith]]></xnat:lastname></xnat:PI>" in body
         )
         assert access_call.args == ("/data/projects/NEWPROJ/accessibility/public",)
 

@@ -272,9 +272,7 @@ class TestProjectCreate:
         assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}firstname") == " Jane"
         assert root.findtext(f"{{{XNAT_NS}}}PI/{{{XNAT_NS}}}lastname") == "Smith "
 
-    def test_markup_in_the_text_is_escaped(
-        self, service: ProjectService, mock_client: MagicMock
-    ) -> None:
+    def test_markup_is_kept_as_text(self, service: ProjectService, mock_client: MagicMock) -> None:
         self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
 
         service.create(
@@ -419,7 +417,7 @@ class TestProjectCreate:
         with pytest.raises(OperationError, match="created with accessibility private"):
             service.create("NEWPROJ")
 
-    def test_carriage_returns_survive_the_document(
+    def test_line_endings_arrive_as_newlines(
         self, service: ProjectService, mock_client: MagicMock
     ) -> None:
         self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
@@ -427,7 +425,30 @@ class TestProjectCreate:
         service.create("NEWPROJ", description="line one\r\nline two\rthree")
 
         root = self._document(mock_client)
-        assert root.findtext(f"{{{XNAT_NS}}}description") == "line one\r\nline two\rthree"
+        assert root.findtext(f"{{{XNAT_NS}}}description") == "line one\nline two\nthree"
+
+    def test_text_goes_as_one_cdata_section(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        # XNAT drops each blank piece of text its parser reports, and the parser
+        # reports text in pieces split at every escaped character: escaped, the
+        # space between "&" and "<" came back missing from XNAT 1.9.2.1.
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ", name="Étude & <markup>")
+
+        body = mock_client.put.call_args_list[0].kwargs["content"].decode("utf-8")
+        assert "<xnat:name><![CDATA[Étude & <markup>]]></xnat:name>" in body
+
+    def test_a_cdata_terminator_in_the_text_survives(
+        self, service: ProjectService, mock_client: MagicMock
+    ) -> None:
+        self._missing_then(mock_client, SAMPLE_PROJECT_ROW)
+
+        service.create("NEWPROJ", name="a ]]> b ]]>")
+
+        root = self._document(mock_client)
+        assert root.findtext(f"{{{XNAT_NS}}}name") == "a ]]> b ]]>"
 
     def test_a_control_character_in_the_id_names_the_id(
         self, service: ProjectService, mock_client: MagicMock
