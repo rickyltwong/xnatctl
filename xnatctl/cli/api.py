@@ -8,6 +8,7 @@ from __future__ import annotations
 import json as json_module
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from urllib.parse import quote
@@ -19,6 +20,13 @@ from xnatctl.cli.common import (
     global_options,
     handle_errors,
     require_auth,
+)
+from xnatctl.core.exceptions import (
+    RequestTimeoutError,
+    RetryExhaustedError,
+    ServerError,
+    ServerUnreachableError,
+    XNATConnectionError,
 )
 from xnatctl.core.output import OutputFormat, print_json, print_output, print_warning
 
@@ -557,6 +565,15 @@ def api_put(
             click.echo(resp.text)
 
 
+def _delete_may_have_run(error: Exception) -> bool:
+    """False only when XNAT never got the DELETE, or refused it before running it."""
+    cause = error.last_error if isinstance(error, RetryExhaustedError) else error
+    if isinstance(cause, ServerUnreachableError | RequestTimeoutError):
+        return False
+    # The retry policy treats 429 and 503 as refusals before the request runs.
+    return not (isinstance(cause, ServerError) and cause.status_code in (429, 503))
+
+
 @api.command("delete")
 @click.argument("path")
 @click.option(
@@ -570,6 +587,13 @@ def api_put(
     is_flag=True,
     help="Skip confirmation",
 )
+@click.option(
+    "--timeout",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Read timeout in seconds: how long to wait for XNAT's answer "
+    "(default: the profile's timeout).",
+)
 @global_options
 @handle_errors
 @require_auth
@@ -578,8 +602,12 @@ def api_delete(
     path: str,
     params: tuple[str, ...],
     yes: bool,
+    timeout: int | None,
 ) -> None:
     """DELETE request to any XNAT endpoint.
+
+    The request is not repeated after a timeout or a server error: XNAT may
+    still be deleting, so check before running it again.
 
     \b
     Examples:
@@ -594,7 +622,23 @@ def api_delete(
     qs = _build_query_string(params)
     url = f"{path}?{qs}" if qs else path
 
-    resp = client.delete(url)
+    resource = path.split("?", 1)[0]
+    # Inside double quotes cmd.exe and PowerShell keep spaces and "&" literal.
+    quoted = f'"{resource}"' if os.name == "nt" else shlex.quote(resource)
+    unclear = (
+        "No further DELETE was sent after this. XNAT may still be deleting. "
+        "Check before running it again, with the same profile: "
+        f"xnatctl api get {quoted}"
+    )
+    try:
+        resp = client.delete(url, timeout=timeout, max_retries=0)
+    except (XNATConnectionError, ServerError) as e:
+        if _delete_may_have_run(e):
+            e.hint = unclear
+        raise
+    except KeyboardInterrupt:
+        print_warning(unclear)
+        raise
 
     if resp.status_code in (200, 204):
         click.echo(f"Deleted: {path}", err=True)

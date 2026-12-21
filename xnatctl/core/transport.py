@@ -263,8 +263,12 @@ def stream(
                 },
             )
 
+            # See request(): never resend after a redirect turned it into a GET.
             can_reauth = (
-                client.auto_reauth and not did_reauth and bool(client.username and client.password)
+                client.auto_reauth
+                and not did_reauth
+                and bool(client.username and client.password)
+                and response.request.method == method_upper
             )
             if code == 401 and can_reauth:
                 response.close()
@@ -460,7 +464,16 @@ def request(
             )
 
             if resp.status_code == 401:
-                if client.auto_reauth and not did_reauth and client.username and client.password:
+                # A redirect that turned the request into a GET means the
+                # 401 refused the GET, not the original request, which may
+                # already have run: sending it again could run it twice.
+                if (
+                    client.auto_reauth
+                    and not did_reauth
+                    and client.username
+                    and client.password
+                    and resp.request.method == method.upper()
+                ):
                     logger.debug("401 on %s %s; re-authenticating and retrying once", method, path)
                     client.authenticate()
                     did_reauth = True
