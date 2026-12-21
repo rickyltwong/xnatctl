@@ -1266,7 +1266,8 @@ newer API endpoints that xnatctl does not yet wrap.
 
 - ``api get`` -- GET request to any endpoint
 - ``api post`` -- POST with optional JSON body or file payload
-- ``api put`` -- PUT with optional JSON body or file payload
+- ``api put`` -- PUT with optional JSON body or file payload. Not repeated after a
+  read timeout or a server error. ``--timeout`` sets the read timeout in seconds.
 - ``api delete`` -- DELETE (requires confirmation or ``--yes``). Not repeated after a
   read timeout or a server error. ``--timeout`` sets the read timeout in seconds.
 

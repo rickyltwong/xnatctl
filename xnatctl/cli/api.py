@@ -10,10 +10,12 @@ import os
 import re
 import shlex
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
 
 import click
+import httpx
 
 from xnatctl.cli.common import (
     Context,
@@ -217,7 +219,7 @@ def _build_query_string(params: tuple[str, ...]) -> str:
     return "&".join(parts)
 
 
-_RESOURCE_FILE_RE = re.compile(r"/resources/[^/?]+/files/[^/?]+")
+_RESOURCE_FILES_RE = re.compile(r"/resources/[^/?]+/files(?=/[^/?])")
 
 
 def _param_value(params: tuple[str, ...], key: str) -> str | None:
@@ -229,7 +231,7 @@ def _param_value(params: tuple[str, ...], key: str) -> str | None:
 
 
 def _is_resource_file_path(path: str) -> bool:
-    return _RESOURCE_FILE_RE.search(path.split("?", 1)[0]) is not None
+    return _RESOURCE_FILES_RE.search(path.split("?", 1)[0]) is not None
 
 
 def _maybe_add_inbody(path: str, params: tuple[str, ...], *, has_body: bool) -> tuple[str, ...]:
@@ -447,6 +449,56 @@ def api_post(
             click.echo(resp.text)
 
 
+_timeout_option = click.option(
+    "--timeout",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Read timeout in seconds: how long to wait for XNAT's answer "
+    "(default: the profile's timeout).",
+)
+
+
+def _may_have_run(error: Exception) -> bool:
+    """False only when XNAT never got the request, or refused it before running it."""
+    cause = error.last_error if isinstance(error, RetryExhaustedError) else error
+    if isinstance(cause, ServerUnreachableError | RequestTimeoutError):
+        return False
+    # The retry policy treats 429 and 503 as refusals before the request runs.
+    return not (isinstance(cause, ServerError) and cause.status_code in (429, 503))
+
+
+def _send_once(
+    verb: str, doing: str, path: str, send: Callable[[], httpx.Response]
+) -> httpx.Response:
+    """Send a request that is never repeated, and say what to check when its outcome is open.
+
+    ``send`` must pass ``max_retries=0``. After a read timeout or a server
+    error XNAT may still be running the request, so a second send could run
+    it twice.
+    """
+    resource = path.split("?", 1)[0]
+    files = _RESOURCE_FILES_RE.search(resource)
+    if files:
+        # A GET of the file itself would download it; list the resource's files instead.
+        resource = resource[: files.end()]
+    # Inside double quotes cmd.exe and PowerShell keep spaces and "&" literal.
+    quoted = f'"{resource}"' if os.name == "nt" else shlex.quote(resource)
+    unclear = (
+        f"No further {verb} was sent after this. XNAT may still be {doing}. "
+        "Check before running it again, with the same profile, for example: "
+        f"xnatctl api get {quoted}"
+    )
+    try:
+        return send()
+    except (XNATConnectionError, ServerError) as e:
+        if _may_have_run(e):
+            e.hint = unclear
+        raise
+    except KeyboardInterrupt:
+        print_warning(unclear)
+        raise
+
+
 @api.command("put")
 @click.argument("path")
 @click.option(
@@ -480,6 +532,7 @@ def api_post(
         "application/octet-stream)."
     ),
 )
+@_timeout_option
 @global_options
 @handle_errors
 @require_auth
@@ -490,8 +543,12 @@ def api_put(
     data: str | None,
     file_path: str | None,
     content_type: str | None,
+    timeout: int | None,
 ) -> None:
     """PUT request to any XNAT endpoint.
+
+    The request is not repeated after a timeout or a server error: XNAT may
+    still be applying it, so check before running it again.
 
     Binary files (DICOM, ZIP archives, vendor blobs, etc.) are supported via
     ``--file``: payloads that are not valid
@@ -549,11 +606,13 @@ def api_put(
             json_body = None
         headers = {"Content-Type": effective_type}
 
-    resp = client.put(
-        url,
-        json=json_body,
-        data=body,
-        headers=headers,
+    resp = _send_once(
+        "PUT",
+        "applying it",
+        path,
+        lambda: client.put(
+            url, json=json_body, data=body, headers=headers, timeout=timeout, max_retries=0
+        ),
     )
 
     click.echo(f"[{resp.status_code}] PUT {path}", err=True)
@@ -563,15 +622,6 @@ def api_put(
     except (json_module.JSONDecodeError, UnicodeDecodeError):
         if resp.text:
             click.echo(resp.text)
-
-
-def _delete_may_have_run(error: Exception) -> bool:
-    """False only when XNAT never got the DELETE, or refused it before running it."""
-    cause = error.last_error if isinstance(error, RetryExhaustedError) else error
-    if isinstance(cause, ServerUnreachableError | RequestTimeoutError):
-        return False
-    # The retry policy treats 429 and 503 as refusals before the request runs.
-    return not (isinstance(cause, ServerError) and cause.status_code in (429, 503))
 
 
 @api.command("delete")
@@ -587,13 +637,7 @@ def _delete_may_have_run(error: Exception) -> bool:
     is_flag=True,
     help="Skip confirmation",
 )
-@click.option(
-    "--timeout",
-    type=click.IntRange(min=1),
-    default=None,
-    help="Read timeout in seconds: how long to wait for XNAT's answer "
-    "(default: the profile's timeout).",
-)
+@_timeout_option
 @global_options
 @handle_errors
 @require_auth
@@ -622,23 +666,12 @@ def api_delete(
     qs = _build_query_string(params)
     url = f"{path}?{qs}" if qs else path
 
-    resource = path.split("?", 1)[0]
-    # Inside double quotes cmd.exe and PowerShell keep spaces and "&" literal.
-    quoted = f'"{resource}"' if os.name == "nt" else shlex.quote(resource)
-    unclear = (
-        "No further DELETE was sent after this. XNAT may still be deleting. "
-        "Check before running it again, with the same profile: "
-        f"xnatctl api get {quoted}"
+    resp = _send_once(
+        "DELETE",
+        "deleting",
+        path,
+        lambda: client.delete(url, timeout=timeout, max_retries=0),
     )
-    try:
-        resp = client.delete(url, timeout=timeout, max_retries=0)
-    except (XNATConnectionError, ServerError) as e:
-        if _delete_may_have_run(e):
-            e.hint = unclear
-        raise
-    except KeyboardInterrupt:
-        print_warning(unclear)
-        raise
 
     if resp.status_code in (200, 204):
         click.echo(f"Deleted: {path}", err=True)
