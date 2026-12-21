@@ -140,8 +140,12 @@ async def stream(
                 },
             )
 
+            # See request(): never resend after a redirect turned it into a GET.
             can_reauth = (
-                client.auto_reauth and not did_reauth and bool(client.username and client.password)
+                client.auto_reauth
+                and not did_reauth
+                and bool(client.username and client.password)
+                and response.request.method == method_upper
             )
             if code == 401 and can_reauth:
                 await response.aclose()
@@ -305,10 +309,12 @@ async def request(
             )
 
             if resp.status_code == 401:
+                # See stream(): never resend after a redirect turned it into a GET.
                 can_reauth = (
                     client.auto_reauth
                     and not did_reauth
                     and bool(client.username and client.password)
+                    and resp.request.method == method.upper()
                 )
                 if can_reauth:
                     logger.debug("401 on %s %s; re-authenticating and retrying once", method, path)

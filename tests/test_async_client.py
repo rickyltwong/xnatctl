@@ -716,3 +716,32 @@ async def test_get_client_no_disabled_warning_with_ca_bundle(
         assert not any("DISABLED" in r.message for r in caplog.records)
     finally:
         await client.aclose()
+
+
+async def test_a_stream_redirected_to_get_does_not_resend_after_a_401() -> None:
+    # The 303 may mean the DELETE already ran; the 401 refused only the GET.
+    sent: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/data/JSESSION":
+            return httpx.Response(200, text="FRESH")
+        if request.method == "DELETE":
+            return httpx.Response(303, headers={"Location": "/data/result"})
+        return httpx.Response(401)
+
+    client = AsyncXNATClient(
+        base_url="https://xnat.example.org",
+        username="user",
+        password="pass",
+        session_token="stale",
+        auto_reauth=True,
+        max_retries=0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(SessionExpiredError):
+        async with client.stream("DELETE", "/data/experiments/E1"):
+            pass
+
+    assert sent == ["DELETE /data/experiments/E1", "GET /data/result"]

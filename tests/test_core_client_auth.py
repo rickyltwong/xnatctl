@@ -303,3 +303,114 @@ def test_whoami_falls_back_to_username_hint_when_current_user_endpoints_unavaila
         "email": "",
         "enabled": True,
     }
+
+
+def _redirected_then_refused(sent: list[str]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/data/JSESSION":
+            return httpx.Response(200, text="FRESH")
+        if request.method == "DELETE":
+            return httpx.Response(303, headers={"Location": "/data/result"})
+        return httpx.Response(401)
+
+    return handler
+
+
+def test_a_401_after_a_redirect_to_get_does_not_resend_the_delete() -> None:
+    # The 303 may mean the DELETE already ran; the 401 refused only the GET.
+    sent: list[str] = []
+    client = XNATClient(
+        base_url="https://example.org",
+        username="user",
+        password="pass",
+        session_token="old-token",
+        auto_reauth=True,
+        max_retries=0,
+        transport=httpx.MockTransport(_redirected_then_refused(sent)),
+    )
+
+    with pytest.raises(SessionExpiredError):
+        client.delete("/data/experiments/E1")
+
+    assert sent == ["DELETE /data/experiments/E1", "GET /data/result"]
+
+
+def test_a_401_on_the_delete_itself_still_reauthenticates() -> None:
+    sent: list[str] = []
+    answers = iter([httpx.Response(401), httpx.Response(200)])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/data/JSESSION":
+            return httpx.Response(200, text="FRESH")
+        return next(answers)
+
+    client = XNATClient(
+        base_url="https://example.org",
+        username="user",
+        password="pass",
+        session_token="old-token",
+        auto_reauth=True,
+        max_retries=0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert client.delete("/data/experiments/E1").status_code == 200
+    assert sent == [
+        "DELETE /data/experiments/E1",
+        "POST /data/JSESSION",
+        "DELETE /data/experiments/E1",
+    ]
+
+
+def test_a_stream_redirected_to_get_does_not_resend_after_a_401() -> None:
+    sent: list[str] = []
+    client = XNATClient(
+        base_url="https://example.org",
+        username="user",
+        password="pass",
+        session_token="old-token",
+        auto_reauth=True,
+        max_retries=0,
+        transport=httpx.MockTransport(_redirected_then_refused(sent)),
+    )
+
+    with pytest.raises(SessionExpiredError):
+        with client.stream("DELETE", "/data/experiments/E1"):
+            pass
+
+    assert sent == ["DELETE /data/experiments/E1", "GET /data/result"]
+
+
+def test_a_401_after_a_307_still_reauthenticates_and_resends() -> None:
+    # A 307 keeps the DELETE, so the 401 refused the DELETE itself.
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/data/JSESSION":
+            return httpx.Response(200, text="FRESH")
+        if request.url.path == "/data/experiments/E1":
+            return httpx.Response(307, headers={"Location": "/data/moved/E1"})
+        refused_before = sent.count("DELETE /data/moved/E1") == 1
+        return httpx.Response(401 if refused_before else 200)
+
+    client = XNATClient(
+        base_url="https://example.org",
+        username="user",
+        password="pass",
+        session_token="old-token",
+        auto_reauth=True,
+        max_retries=0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert client.delete("/data/experiments/E1").status_code == 200
+    assert sent == [
+        "DELETE /data/experiments/E1",
+        "DELETE /data/moved/E1",
+        "POST /data/JSESSION",
+        "DELETE /data/experiments/E1",
+        "DELETE /data/moved/E1",
+    ]

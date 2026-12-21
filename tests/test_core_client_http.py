@@ -206,6 +206,26 @@ class TestTransportFailureMapping:
 
         assert len(calls) == 3, "initial attempt plus two retries"
 
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            lambda request: httpx.Response(500, text="boom"),
+            lambda request: httpx.Response(504, text="gateway timeout"),
+            lambda request: (_ for _ in ()).throw(
+                httpx.ReadTimeout("read timed out", request=request)
+            ),
+        ],
+        ids=["500", "504", "read-timeout"],
+    )
+    def test_a_delete_with_no_retries_is_sent_once(self, failure: Handler) -> None:
+        # The per-call override beats the client's budget of 3.
+        client, calls = make_client(failure, max_retries=3)
+
+        with pytest.raises(RetryExhaustedError):
+            client.delete("/data/experiments/E1", max_retries=0)
+
+        assert len(calls) == 1
+
     def test_recovers_when_the_transport_stops_failing(self) -> None:
         attempts = {"n": 0}
 

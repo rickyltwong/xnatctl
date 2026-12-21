@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import click
@@ -10,6 +12,17 @@ from conftest import config_seam, core_config_seam
 
 from xnatctl.cli.main import cli
 from xnatctl.core.config import Config, Profile
+from xnatctl.core.exceptions import (
+    NetworkError,
+    PermissionDeniedError,
+    RequestTimeoutError,
+    ResourceNotFoundError,
+    RetryExhaustedError,
+    ServerError,
+    ServerUnreachableError,
+)
+
+_URL = "https://xnat.example.org"
 
 
 @pytest.fixture
@@ -1174,6 +1187,121 @@ class TestApiDelete:
 
         assert result.exit_code == 0
         assert "Deleted" in result.output
+        client.delete.assert_called_once_with(
+            "/data/projects/PROJ1/subjects/SUB001", timeout=None, max_retries=0
+        )
+
+    def test_api_delete_passes_the_timeout(self, runner: CliRunner) -> None:
+        client = _mock_client()
+        client.delete.return_value = MagicMock(status_code=200)
+
+        result = self._invoke(runner, client, "/data/experiments/E1", "--yes", "--timeout", "600")
+
+        assert result.exit_code == 0, result.output
+        client.delete.assert_called_once_with("/data/experiments/E1", timeout=600, max_retries=0)
+
+    def test_api_delete_refuses_a_zero_timeout(self, runner: CliRunner) -> None:
+        client = _mock_client()
+
+        result = self._invoke(runner, client, "/data/experiments/E1", "--yes", "--timeout", "0")
+
+        assert result.exit_code == 2
+        client.delete.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            RetryExhaustedError(
+                "request", 1, ServerError(500, "DELETE", "/data/experiments/E1", "boom")
+            ),
+            RetryExhaustedError("request", 1, NetworkError(_URL, "Timeout after 600s")),
+            ServerError(524, "DELETE", "/data/experiments/E1", "origin timeout"),
+        ],
+        ids=["500", "read-timeout", "other-5xx"],
+    )
+    def test_api_delete_without_a_clear_answer_says_to_check(
+        self, runner: CliRunner, error: Exception
+    ) -> None:
+        client = _mock_client()
+        client.delete.side_effect = error
+
+        result = self._invoke(runner, client, "/data/experiments/E1", "--yes")
+
+        assert result.exit_code == (1 if isinstance(error, ServerError) else 4), result.output
+        output = " ".join(result.output.split())  # the hint is wrapped
+        assert "No further DELETE was sent after this. XNAT may still be deleting." in output
+        assert "with the same profile: xnatctl api get /data/experiments/E1" in output
+        client.delete.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("error", "exit_code"),
+        [
+            (PermissionDeniedError(resource="/data/experiments/E1"), 6),
+            (ResourceNotFoundError("experiment", "E1"), 5),
+            (RetryExhaustedError("request", 1, ServerUnreachableError(_URL)), 4),
+            (RequestTimeoutError(_URL, 10), 4),
+            (
+                RetryExhaustedError(
+                    "request", 1, ServerError(429, "DELETE", "/data/experiments/E1", "slow down")
+                ),
+                4,
+            ),
+            (
+                RetryExhaustedError(
+                    "request", 1, ServerError(503, "DELETE", "/data/experiments/E1", "busy")
+                ),
+                4,
+            ),
+        ],
+        ids=["403", "404", "unreachable", "connect-timeout", "429", "503"],
+    )
+    def test_api_delete_refused_or_never_sent_gets_no_warning(
+        self, runner: CliRunner, error: Exception, exit_code: int
+    ) -> None:
+        client = _mock_client()
+        client.delete.side_effect = error
+
+        result = self._invoke(runner, client, "/data/experiments/E1", "--yes")
+
+        assert result.exit_code == exit_code, result.output
+        assert "may still be deleting" not in result.output
+
+    def test_api_delete_interrupted_while_waiting_warns(self, runner: CliRunner) -> None:
+        client = _mock_client()
+        client.delete.side_effect = KeyboardInterrupt
+
+        result = self._invoke(runner, client, "/data/experiments/E1", "--yes")
+
+        assert result.exit_code == 7, result.output
+        stderr = " ".join(result.stderr.split())
+        assert "XNAT may still be deleting" in stderr
+        assert "xnatctl api get /data/experiments/E1" in stderr
+
+    def test_api_delete_suggests_a_quoted_path_without_the_query(self, runner: CliRunner) -> None:
+        client = _mock_client()
+        client.delete.side_effect = ServerError(500, "DELETE", "/data/projects/My Proj", "boom")
+
+        with patch("xnatctl.cli.api.os", SimpleNamespace(name="posix")):
+            result = self._invoke(runner, client, "/data/projects/My Proj?token=abc", "--yes")
+
+        output = " ".join(result.output.split())
+        assert "xnatctl api get '/data/projects/My Proj'" in output
+        assert "token=abc" not in output
+
+    def test_api_delete_quotes_the_path_for_windows(self, runner: CliRunner) -> None:
+        client = _mock_client()
+        client.delete.side_effect = ServerError(500, "DELETE", "/data/R&D Proj", "boom")
+
+        with patch("xnatctl.cli.api.os", SimpleNamespace(name="nt")):
+            result = self._invoke(runner, client, "/data/R&D Proj", "--yes")
+
+        assert 'xnatctl api get "/data/R&D Proj"' in " ".join(result.output.split())
+
+    def _invoke(self, runner: CliRunner, client: MagicMock, *args: str) -> Any:
+        with core_config_seam(_mock_config()):
+            with config_seam(_mock_config()):
+                with patch("xnatctl.cli.common.XNATClient", return_value=client):
+                    return runner.invoke(cli, ["api", "delete", *args])
 
     def test_api_delete_aborted(self, runner: CliRunner) -> None:
         client = _mock_client()
