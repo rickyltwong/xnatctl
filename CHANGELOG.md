@@ -48,8 +48,9 @@ All notable changes to this project will be documented in this file.
 
 **Features**
 
-- `api delete --timeout SECONDS` sets the read timeout: how long to wait for
-  XNAT's answer. The default is still the profile's timeout.
+- `api delete --timeout SECONDS` and `api put --timeout SECONDS` set the read
+  timeout: how long to wait for XNAT's answer. The default is still the
+  profile's timeout.
 - New in the Python API: `SubjectService.rename_run` returns a
   `SubjectRenameRun`, the engine behind `subject rename`. The run class,
   `SubjectRenameOutcome` and `plan_pattern_renames` are in
@@ -75,13 +76,14 @@ All notable changes to this project will be documented in this file.
 
 **Fixes**
 
-- `api delete` no longer repeats the DELETE after a read timeout or an HTTP
-  500, 502 or 504. It was sent up to 3 more times, while XNAT could still be
-  running the first one. When the answer leaves that open, or when
-  interrupted while waiting, it now says the delete may still be running, and
-  to check with `xnatctl api get` before running it again. It is also no
-  longer retried after a 429, a 503 or a connection failure; XNAT did not run
-  it, so run it again.
+- `api delete` and `api put` no longer repeat the request after a read
+  timeout, a connection dropped after sending, or an HTTP 500, 502 or 504.
+  It was sent up to 3 more times, while XNAT could still be running the first
+  one. When the answer leaves that open, or when interrupted while waiting,
+  they now say XNAT may still be running it, and to check with
+  `xnatctl api get` before running it again. They also no longer retry after
+  a 429, a 503 or a failure to connect; XNAT did not run the request, so run
+  it again.
 - After a redirect turns a request into a GET, a 401 on that GET no longer
   makes xnatctl log in again and resend the original request, which may
   already have run.

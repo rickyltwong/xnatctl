@@ -217,12 +217,13 @@ class TestTransportFailureMapping:
         ],
         ids=["500", "504", "read-timeout"],
     )
-    def test_a_delete_with_no_retries_is_sent_once(self, failure: Handler) -> None:
+    @pytest.mark.parametrize("method", ["delete", "put"])
+    def test_a_write_with_no_retries_is_sent_once(self, failure: Handler, method: str) -> None:
         # The per-call override beats the client's budget of 3.
         client, calls = make_client(failure, max_retries=3)
 
         with pytest.raises(RetryExhaustedError):
-            client.delete("/data/experiments/E1", max_retries=0)
+            getattr(client, method)("/data/experiments/E1", max_retries=0)
 
         assert len(calls) == 1
 

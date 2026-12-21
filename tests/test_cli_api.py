@@ -571,6 +571,93 @@ class TestApiPut:
         client.put.assert_not_called()
 
 
+class TestApiPutSendsOnce:
+    def _invoke(self, runner: CliRunner, client: MagicMock, *args: str) -> Any:
+        with core_config_seam(_mock_config()):
+            with config_seam(_mock_config()):
+                with patch("xnatctl.cli.common.XNATClient", return_value=client):
+                    return runner.invoke(cli, ["api", "put", *args])
+
+    def test_put_is_sent_once_with_the_timeout(self, runner: CliRunner) -> None:
+        client = _mock_client()
+        client.put.return_value = MagicMock(status_code=200, text="")
+
+        result = self._invoke(
+            runner, client, "/data/projects/P", "--data", '{"a": 1}', "--timeout", "600"
+        )
+
+        assert result.exit_code == 0, result.output
+        client.put.assert_called_once_with(
+            "/data/projects/P", json={"a": 1}, data=None, headers=None, timeout=600, max_retries=0
+        )
+
+    def test_put_timeout_defaults_to_the_profile(self, runner: CliRunner) -> None:
+        client = _mock_client()
+        client.put.return_value = MagicMock(status_code=200, text="")
+
+        result = self._invoke(runner, client, "/data/projects/P", "--data", '{"a": 1}')
+
+        assert result.exit_code == 0, result.output
+        assert client.put.call_args.kwargs["timeout"] is None
+        assert client.put.call_args.kwargs["max_retries"] == 0
+
+    def test_put_without_a_clear_answer_says_to_check(self, runner: CliRunner) -> None:
+        client = _mock_client()
+        client.put.side_effect = RetryExhaustedError(
+            "request", 1, ServerError(500, "PUT", "/data/projects/P", "boom")
+        )
+
+        result = self._invoke(runner, client, "/data/projects/P", "--data", '{"a": 1}')
+
+        assert result.exit_code == 4, result.output
+        output = " ".join(result.output.split())
+        assert "No further PUT was sent after this. XNAT may still be applying it." in output
+        assert "with the same profile, for example: xnatctl api get /data/projects/P" in output
+        client.put.assert_called_once()
+
+    def test_put_of_a_file_suggests_listing_its_folder(self, runner: CliRunner) -> None:
+        client = _mock_client()
+        client.put.side_effect = RetryExhaustedError(
+            "request", 1, NetworkError(_URL, "Timeout after 600s")
+        )
+
+        result = self._invoke(
+            runner,
+            client,
+            "/data/experiments/E1/resources/RAW/files/big.zip",
+            "--data",
+            "x",
+            "--content-type",
+            "application/zip",
+        )
+
+        output = " ".join(result.output.split())
+        assert "xnatctl api get /data/experiments/E1/resources/RAW/files " in output + " "
+        assert "big.zip" not in output.split("api get", 1)[1]
+
+    def test_put_refused_before_running_gets_no_warning(self, runner: CliRunner) -> None:
+        client = _mock_client()
+        client.put.side_effect = RetryExhaustedError(
+            "request", 1, ServerError(503, "PUT", "/data/projects/P", "busy")
+        )
+
+        result = self._invoke(runner, client, "/data/projects/P", "--data", '{"a": 1}')
+
+        assert result.exit_code == 4, result.output
+        assert "may still be applying" not in result.output
+
+    def test_put_interrupted_while_waiting_warns(self, runner: CliRunner) -> None:
+        client = _mock_client()
+        client.put.side_effect = KeyboardInterrupt
+
+        result = self._invoke(runner, client, "/data/projects/P", "--data", '{"a": 1}')
+
+        assert result.exit_code == 7, result.output
+        stderr = " ".join(result.stderr.split())
+        assert "XNAT may still be applying it" in stderr
+        assert "xnatctl api get /data/projects/P" in stderr
+
+
 class TestInbodyHelpers:
     def test_named_file_matches(self) -> None:
         from xnatctl.cli.api import _is_resource_file_path
@@ -1230,7 +1317,7 @@ class TestApiDelete:
         assert result.exit_code == (1 if isinstance(error, ServerError) else 4), result.output
         output = " ".join(result.output.split())  # the hint is wrapped
         assert "No further DELETE was sent after this. XNAT may still be deleting." in output
-        assert "with the same profile: xnatctl api get /data/experiments/E1" in output
+        assert "with the same profile, for example: xnatctl api get /data/experiments/E1" in output
         client.delete.assert_called_once()
 
     @pytest.mark.parametrize(
@@ -1302,6 +1389,19 @@ class TestApiDelete:
             with config_seam(_mock_config()):
                 with patch("xnatctl.cli.common.XNATClient", return_value=client):
                     return runner.invoke(cli, ["api", "delete", *args])
+
+    def test_api_delete_of_a_nested_file_suggests_the_resource_files(
+        self, runner: CliRunner
+    ) -> None:
+        client = _mock_client()
+        client.delete.side_effect = ServerError(500, "DELETE", "/data/x", "boom")
+
+        result = self._invoke(
+            runner, client, "/data/experiments/E1/resources/RAW/files/sub/files/x.nii", "--yes"
+        )
+
+        output = " ".join(result.output.split())
+        assert output.endswith("xnatctl api get /data/experiments/E1/resources/RAW/files")
 
     def test_api_delete_aborted(self, runner: CliRunner) -> None:
         client = _mock_client()
